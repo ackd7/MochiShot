@@ -5,6 +5,7 @@ mod config;
 mod dpi;
 mod g2;
 mod glass;
+mod hotkey_guard;
 mod icons;
 mod ocr;
 mod overlay;
@@ -23,14 +24,12 @@ use windows::{
     core::{w, PCWSTR},
     Win32::{
         Foundation::*,
-        System::{
-            Com::*,
-            LibraryLoader::GetModuleHandleW,
-            Threading::CreateMutexW,
-        },
+        System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
         UI::{
             HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
-            Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT},
+            Input::KeyboardAndMouse::{
+                RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
+            },
             Shell::{
                 Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
                 NOTIFYICONDATAW,
@@ -157,10 +156,15 @@ impl AppRuntime {
     }
 
     fn update_tray_tooltip(&mut self) {
-        let tip = format!("MochiShot 截图 ({})", config::format_hotkey(self.config.capture_hotkey));
+        let tip = format!(
+            "MochiShot 截图 ({})",
+            config::format_hotkey(self.config.capture_hotkey)
+        );
         fill_wide_tip(&mut self.nid.szTip, &tip);
         if self.tray_added {
-            unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &self.nid); }
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &self.nid);
+            }
         }
     }
 
@@ -177,10 +181,25 @@ impl AppRuntime {
                 "全屏快截 ({})",
                 config::format_hotkey(self.config.pin_clipboard_hotkey)
             ));
-            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_CAPTURE as usize, PCWSTR(cap_label.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_QUICKFULL as usize, PCWSTR(full_label.as_ptr()));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                IDM_TRAY_CAPTURE as usize,
+                PCWSTR(cap_label.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                IDM_TRAY_QUICKFULL as usize,
+                PCWSTR(full_label.as_ptr()),
+            );
             if pin::active_pin_count() > 0 {
-                let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_CLOSEPINS as usize, w!("关闭全部桌面贴图"));
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    IDM_TRAY_CLOSEPINS as usize,
+                    w!("关闭全部桌面贴图"),
+                );
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let enabled = config::load_config().auto_start_on_boot;
@@ -190,10 +209,25 @@ impl AppRuntime {
             } else {
                 MF_STRING | MF_UNCHECKED
             };
-            let _ = AppendMenuW(menu, auto_flag, IDM_TRAY_AUTOSTART as usize, w!("开机自动启动"));
-            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_SETTINGS as usize, w!("打开 Mochi 设置中心..."));
+            let _ = AppendMenuW(
+                menu,
+                auto_flag,
+                IDM_TRAY_AUTOSTART as usize,
+                w!("开机自动启动"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                IDM_TRAY_SETTINGS as usize,
+                w!("打开 Mochi 设置中心..."),
+            );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_EXIT as usize, w!("退出 MochiShot"));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                IDM_TRAY_EXIT as usize,
+                w!("退出 MochiShot"),
+            );
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -226,7 +260,12 @@ impl AppRuntime {
                     let next = !enabled;
                     if let Err(err) = config::set_autostart(next) {
                         let message = to_wide(&format!("开机自启更改失败：{err}"));
-                        MessageBoxW(self.host_hwnd, PCWSTR(message.as_ptr()), w!("MochiShot"), MB_ICONERROR);
+                        MessageBoxW(
+                            self.host_hwnd,
+                            PCWSTR(message.as_ptr()),
+                            w!("MochiShot"),
+                            MB_ICONERROR,
+                        );
                     } else {
                         cfg.auto_start_on_boot = next;
                         self.settings.update_autostart(next);
@@ -253,8 +292,7 @@ unsafe extern "system" fn tray_host_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let restart_msg = TASKBAR_RESTART_MSG.load(Ordering::Relaxed);
-    if (restart_msg != 0 && msg == restart_msg)
-        || (msg == WM_TIMER && wparam.0 == TRAY_RETRY_TIMER)
+    if (restart_msg != 0 && msg == restart_msg) || (msg == WM_TIMER && wparam.0 == TRAY_RETRY_TIMER)
     {
         APP.with(|cell| {
             if let Some(rc) = cell.borrow().as_ref() {
@@ -269,9 +307,15 @@ unsafe extern "system" fn tray_host_wnd_proc(
     match msg {
         WM_HOTKEY => {
             let id = wparam.0 as i32;
+            if !matches!(id, HOTKEY_ID_CAPTURE | HOTKEY_ID_QUICKFULL) {
+                return LRESULT(0);
+            }
             APP.with(|cell| {
                 if let Some(rc) = cell.borrow().as_ref() {
                     if let Ok(app) = rc.try_borrow() {
+                        if hotkey_guard::blocked(&app.settings.current_config()) {
+                            return;
+                        }
                         if id == HOTKEY_ID_CAPTURE {
                             let _ = app.overlay.borrow_mut().start_capture_session();
                         } else if id == HOTKEY_ID_QUICKFULL {
@@ -331,10 +375,20 @@ unsafe extern "system" fn tray_host_wnd_proc(
 fn run_self_test() -> i32 {
     // The release executable must carry the application icon under the shared resource ID.
     unsafe {
-        let Ok(module) = GetModuleHandleW(None) else { return 30; };
-        let icon = LoadImageW(module, PCWSTR(APP_ICON_RESOURCE_ID as *const u16), IMAGE_ICON,
-            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
-        let Ok(icon) = icon else { return 30; };
+        let Ok(module) = GetModuleHandleW(None) else {
+            return 30;
+        };
+        let icon = LoadImageW(
+            module,
+            PCWSTR(APP_ICON_RESOURCE_ID as *const u16),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        );
+        let Ok(icon) = icon else {
+            return 30;
+        };
         let _ = DestroyIcon(HICON(icon.0));
     }
     // 1. Spring physics convergence
@@ -356,7 +410,10 @@ fn run_self_test() -> i32 {
     }
 
     // 3. Hotkey formatting
-    let hk = config::HotkeyBinding { modifiers: 2 | 4, vk: b'S' as u32 };
+    let hk = config::HotkeyBinding {
+        modifiers: 2 | 4,
+        vk: b'S' as u32,
+    };
     if config::format_hotkey(hk) != "Ctrl + Shift + S" {
         return 12;
     }
@@ -380,8 +437,16 @@ fn run_self_test() -> i32 {
         return 13;
     }
     let mut stitcher = scroll_stitch::ScrollStitcher::default();
-    stitcher.push(capture::CapturedImage::new(40, 30, frame[..40 * 30 * 4].to_vec()));
-    stitcher.push(capture::CapturedImage::new(40, 30, frame[40 * 15 * 4..40 * 45 * 4].to_vec()));
+    stitcher.push(capture::CapturedImage::new(
+        40,
+        30,
+        frame[..40 * 30 * 4].to_vec(),
+    ));
+    stitcher.push(capture::CapturedImage::new(
+        40,
+        30,
+        frame[40 * 15 * 4..40 * 45 * 4].to_vec(),
+    ));
     if stitcher.image.as_ref().map(|i| i.height).unwrap_or(0) != 45 {
         return 14;
     }
@@ -442,7 +507,8 @@ fn main() {
                         let mut pid = 0;
                         GetWindowThreadProcessId(existing, Some(&mut pid));
                         let _ = AllowSetForegroundWindow(pid);
-                        let _ = PostMessageW(existing, WM_MOCHI_ACTIVATE_EXIST, WPARAM(0), LPARAM(0));
+                        let _ =
+                            PostMessageW(existing, WM_MOCHI_ACTIVATE_EXIST, WPARAM(0), LPARAM(0));
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -452,12 +518,25 @@ fn main() {
         }
 
         let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        TASKBAR_RESTART_MSG.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+        TASKBAR_RESTART_MSG.store(
+            RegisterWindowMessageW(w!("TaskbarCreated")),
+            Ordering::Relaxed,
+        );
 
-        let icon = LoadImageW(hinstance, PCWSTR(APP_ICON_RESOURCE_ID as *const u16), IMAGE_ICON,
-            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR)
-            .map(|h| HICON(h.0)).unwrap_or_default();
-        if icon.is_invalid() { let _ = CloseHandle(hmutex); return; }
+        let icon = LoadImageW(
+            hinstance,
+            PCWSTR(APP_ICON_RESOURCE_ID as *const u16),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        )
+        .map(|h| HICON(h.0))
+        .unwrap_or_default();
+        if icon.is_invalid() {
+            let _ = CloseHandle(hmutex);
+            return;
+        }
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -514,7 +593,7 @@ fn main() {
                 });
             })),
         };
-        let settings_win = settings::SettingsWindow::new(cbs);
+        let settings_win = settings::SettingsWindow::new(cbs, cfg.clone());
 
         let nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -546,7 +625,11 @@ fn main() {
         runtime.borrow_mut().add_tray_icon();
 
         if immediate_capture {
-            let _ = runtime.borrow().overlay.borrow_mut().start_capture_session();
+            let _ = runtime
+                .borrow()
+                .overlay
+                .borrow_mut()
+                .start_capture_session();
         } else if !silent_boot {
             runtime.borrow().settings.show_or_activate();
         } else {
@@ -572,11 +655,9 @@ mod tests {
     use super::*;
     use windows::{
         core::Result,
-        Win32::{
-            Graphics::{
-                Direct2D::{Common::*, *},
-                Imaging::*,
-            },
+        Win32::Graphics::{
+            Direct2D::{Common::*, *},
+            Imaging::*,
         },
     };
     #[test]
@@ -590,10 +671,16 @@ mod tests {
     }
     #[test]
     fn hotkey() {
-        let h = config::HotkeyBinding { modifiers: 6, vk: 83 };
+        let h = config::HotkeyBinding {
+            modifiers: 6,
+            vk: 83,
+        };
         assert_eq!(config::format_hotkey(h), "Ctrl + Shift + S");
         let p = std::env::temp_dir().join("mochishot_cfg.ini");
-        let c = config::AppConfig { capture_hotkey: h, ..Default::default() };
+        let c = config::AppConfig {
+            capture_hotkey: h,
+            ..Default::default()
+        };
         config::save_at(&p, &c).unwrap();
         assert_eq!(config::load_at(&p).capture_hotkey, h);
         let _ = std::fs::remove_file(p);
@@ -623,8 +710,16 @@ mod tests {
             }
         }
         let mut s = scroll_stitch::ScrollStitcher::default();
-        s.push(capture::CapturedImage::new(w, h, t[..(w * h * 4) as usize].to_vec()));
-        s.push(capture::CapturedImage::new(w, h, t[(w * 16 * 4) as usize..].to_vec()));
+        s.push(capture::CapturedImage::new(
+            w,
+            h,
+            t[..(w * h * 4) as usize].to_vec(),
+        ));
+        s.push(capture::CapturedImage::new(
+            w,
+            h,
+            t[(w * 16 * 4) as usize..].to_vec(),
+        ));
         assert_eq!(s.image.as_ref().unwrap().height, 48);
     }
     #[test]
@@ -642,7 +737,8 @@ mod tests {
     fn wic_pixels() -> Result<()> {
         let _c = Com::new()?;
         let (w, h) = (64u32, 64u32);
-        let f: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        let f: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let wic: IWICImagingFactory =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
         let bmp = unsafe {
@@ -653,17 +749,43 @@ mod tests {
         };
         unsafe {
             rt.BeginDraw();
-            rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }));
+            rt.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            }));
             g2::fill_g2_round_rect(
                 &rt,
-                g2::Rect { left: 4.0, top: 4.0, right: 60.0, bottom: 60.0 },
+                g2::Rect {
+                    left: 4.0,
+                    top: 4.0,
+                    right: 60.0,
+                    bottom: 60.0,
+                },
                 16.0,
-                D2D1_COLOR_F { r: 0.1, g: 0.6, b: 0.5, a: 1.0 },
+                D2D1_COLOR_F {
+                    r: 0.1,
+                    g: 0.6,
+                    b: 0.5,
+                    a: 1.0,
+                },
             )?;
             rt.EndDraw(None, None)?;
         }
         let mut p = [0u8; 4];
-        unsafe { bmp.CopyPixels(&WICRect { X: 32, Y: 32, Width: 1, Height: 1 }, 4, &mut p)?; }
+        unsafe {
+            bmp.CopyPixels(
+                &WICRect {
+                    X: 32,
+                    Y: 32,
+                    Width: 1,
+                    Height: 1,
+                },
+                4,
+                &mut p,
+            )?;
+        }
         assert!(p[1] > 100);
         Ok(())
     }
@@ -677,8 +799,14 @@ mod tests {
                 w!("STATIC"),
                 w!("MochiGlassTest"),
                 WS_POPUP,
-                0, 0, 128, 64,
-                None, None, None, None,
+                0,
+                0,
+                128,
+                64,
+                None,
+                None,
+                None,
+                None,
             )?
         };
         e.ensure_window_swap_chain(h.0 as isize)?;
@@ -687,7 +815,9 @@ mod tests {
         e.draw_glass_surface(glass::GlassMode::LiquidGlass)?;
         e.end_frame()?;
         e.suspend_gpu();
-        unsafe { let _ = DestroyWindow(h); }
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
         Ok(())
     }
 }

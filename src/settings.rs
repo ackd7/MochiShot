@@ -1,5 +1,5 @@
 const PAGE_WIDTH: f32 = 476.;
-const PAGE_HEIGHT: f32 = 808.;
+const PAGE_HEIGHT: f32 = 980.;
 
 fn window_bounds(area: RECT, dpi: f32, suggested: Option<RECT>) -> RECT {
     let width = ((PAGE_WIDTH * dpi).round() as i32).min(area.right - area.left);
@@ -144,6 +144,9 @@ enum Hit {
     Reset,
     Control(usize),
     Seed(usize),
+    GameToggle,
+    AddBlacklist,
+    RemoveBlacklist(usize),
 }
 struct Page {
     c: AppConfig,
@@ -273,7 +276,7 @@ impl Page {
         for (name, y, height) in [
             ("快捷键", 82., 168.),
             ("通用与捕获", 294., 276.),
-            ("外观与主题", 614., 172.),
+            ("外观与主题", 614., 120.),
         ] {
             let y = y + offset;
             text(
@@ -286,7 +289,7 @@ impl Page {
             )?;
             fill(rect(16., y, 460., y + height), 26., s.container)?;
         }
-        for y in [142., 202., 350., 406., 462., 518., 666., 718.] {
+        for y in [142., 202., 350., 406., 462., 518., 666.] {
             brush.SetColor(&color(s.divider));
             d.DrawLine(
                 D2D_POINT_2F {
@@ -301,6 +304,38 @@ impl Page {
                 1.,
                 None,
             );
+        }
+        // Game safety card follows the existing card grid and shares its logical DPI space.
+        let card_y = 800. + offset;
+        text("防误触", rect(26., card_y - 26., 460., card_y - 6.), 14., false, false, s.on_surface_variant)?;
+        fill(rect(16., card_y, 460., card_y + 160.), 26., s.container)?;
+        let toggle = centered(238., card_y + 34., 420., 48.);
+        self.zones.push((Hit::GameToggle, toggle));
+        text("游戏全屏防误触", rect(38., card_y + 12., 330., card_y + 56.), 15., false, true, s.on_surface)?;
+        let track = centered(412., card_y + 34., 64., 28.);
+        fill(track, 14., if self.c.ignore_fullscreen_game { s.primary } else { s.switch_unchecked_track })?;
+        stroke_g2_round_rect(d, track, 14., 1., color(s.outline))?;
+        fill(centered(if self.c.ignore_fullscreen_game { 425. } else { 399. }, card_y + 34., 24., 24.), 12., Color::rgb(0xffffff))?;
+        text("快捷键黑名单", rect(38., card_y + 62., 280., card_y + 100.), 14., false, true, s.on_surface)?;
+        let add = centered(398., card_y + 81., 104., 32.);
+        self.zones.push((Hit::AddBlacklist, add));
+        fill(add, 16., s.primary_container)?;
+        text("添加程序", add, 13., true, true, s.on_primary_container)?;
+        let mut x = 38.;
+        let mut y = card_y + 119.;
+        if self.c.blacklist.is_empty() {
+            text("暂无黑名单程序，焦点命中后将跳过快捷键", rect(38., y - 12., 440., y + 12.), 12., false, false, s.on_surface_variant)?;
+        } else {
+            for (i, entry) in self.c.blacklist.iter().enumerate() {
+                let label = format!("{} ×", entry);
+                let w = ((label.chars().count() as f32 * 7.2) + 24.).min(382.);
+                if x + w > 444. { x = 38.; y += 30.; }
+                let chip = rect(x, y - 13., x + w, y + 13.);
+                self.zones.push((Hit::RemoveBlacklist(i), chip));
+                fill(chip, 13., s.primary_container)?;
+                text(&label, chip, 12., true, false, s.on_primary_container)?;
+                x += w + 8.;
+            }
         }
         let rows = [
             (
@@ -347,9 +382,8 @@ impl Page {
                 Hit::Control(3),
             ),
             ("默认保存格式", "", 544., 52., Hit::Control(4)),
-            ("浮层材质", "", 640., 52., Hit::Control(5)),
-            ("深浅色", "", 692., 52., Hit::Control(6)),
-            ("主题色", "", 752., 68., Hit::None),
+            ("深浅色", "", 640., 52., Hit::Control(6)),
+            ("主题色", "", 700., 68., Hit::None),
         ];
         for (title, mut sub, y, rh, k) in rows {
             let y = y + offset;
@@ -734,6 +768,8 @@ impl Page {
                 self.transition();
                 let _ = save_config(&self.c);
             }
+            Hit::GameToggle => { self.c.ignore_fullscreen_game = !self.c.ignore_fullscreen_game; let _ = save_config(&self.c); }
+            Hit::RemoveBlacklist(i) => { if i < self.c.blacklist.len() { self.c.blacklist.remove(i); let _ = save_config(&self.c); } }
             _ => {}
         }
         hit
@@ -749,15 +785,18 @@ pub struct SettingsWindow {
     state: Rc<State>,
 }
 impl SettingsWindow {
-    pub fn new(callbacks: SettingsCallbacks) -> Self {
+    pub fn new(callbacks: SettingsCallbacks, config: AppConfig) -> Self {
         Self {
             state: Rc::new(State {
-                page: RefCell::new(Page::new(AppConfig::default(), None)),
+                page: RefCell::new(Page::new(config, None)),
                 hwnd: Cell::default(),
                 engine: RefCell::new(None),
                 callbacks,
             }),
         }
+    }
+    pub fn current_config(&self) -> AppConfig {
+        self.state.page.borrow().c.clone()
     }
     pub fn is_open(&self) -> bool {
         !self.state.hwnd.get().is_invalid()
@@ -1042,6 +1081,18 @@ unsafe extern "system" fn wnd_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     return LRESULT(0);
                 }
                 Hit::Reset => state.bind(None, AppConfig::default().capture_hotkey),
+                Hit::AddBlacklist => {
+                    use windows::Win32::UI::Controls::Dialogs::*;
+                    use windows::core::{PCWSTR, PWSTR};
+                    let mut file = [0u16; 32768];
+                    let filter: Vec<u16> = "Executable files (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0".encode_utf16().collect();
+                    let mut ofn = OPENFILENAMEW { lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32, hwndOwner: h, lpstrFilter: PCWSTR(filter.as_ptr()), lpstrFile: PWSTR(file.as_mut_ptr()), nMaxFile: file.len() as u32, Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST, ..Default::default() };
+                    if GetOpenFileNameW(&mut ofn).as_bool() {
+                        let path = String::from_utf16_lossy(&file[..file.iter().position(|c| *c == 0).unwrap_or(file.len())]);
+                        let mut p = page.borrow_mut();
+                        if let Some(name) = normalize_blacklist_name(&path) { if !p.c.blacklist.iter().any(|n| n.eq_ignore_ascii_case(&name)) { p.c.blacklist.push(name); let _ = save_config(&p.c); } }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1092,7 +1143,7 @@ fn settings_bounds_follow_monitor_dpi_and_work_area() {
     for dpi in [1., 1.25, 1.5, 1.75, 2.] {
         let r = window_bounds(area, dpi, None);
         assert_eq!((r.right - r.left) as f32, 476. * dpi);
-        assert_eq!((r.bottom - r.top) as f32, 808. * dpi);
+        assert_eq!((r.bottom - r.top) as f32, (PAGE_HEIGHT * dpi).min(1936.));
         let narrow = RECT { left: -720, ..area };
         let fitted = window_bounds(narrow, dpi, None);
         assert!(fitted.left >= narrow.left && fitted.right <= narrow.right);
@@ -1113,10 +1164,13 @@ fn settings_bounds_follow_monitor_dpi_and_work_area() {
 #[test]
 fn settings_window_lifecycle() -> Result<()> {
     let _com = crate::Com::new()?;
-    let window = SettingsWindow::new(SettingsCallbacks {
-        on_rebind_hotkeys: None,
-        on_trigger_capture: None,
-    });
+    let window = SettingsWindow::new(
+        SettingsCallbacks {
+            on_rebind_hotkeys: None,
+            on_trigger_capture: None,
+        },
+        AppConfig::default(),
+    );
     assert!(window.state.engine.borrow().is_none());
     window.show_or_activate();
     assert!(window.is_open());

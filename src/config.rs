@@ -18,6 +18,8 @@ pub struct AppConfig {
     pub default_stroke_size: i32,
     pub default_mosaic_size: i32,
     pub default_color_hex: u32,
+    pub ignore_fullscreen_game: bool,
+    pub blacklist: Vec<String>,
 }
 impl Default for AppConfig {
     fn default() -> Self {
@@ -41,9 +43,57 @@ impl Default for AppConfig {
             default_stroke_size: 4,
             default_mosaic_size: 14,
             default_color_hex: 0xFF3B30,
+            ignore_fullscreen_game: true,
+            blacklist: Vec::new(),
         }
     }
 }
+pub fn normalize_blacklist_name(input: &str) -> Option<String> {
+    let mut name = input
+        .trim()
+        .trim_matches('"')
+        .rsplit(['\\', '/'])
+        .next()?
+        .trim()
+        .to_lowercase();
+    if name.is_empty()
+        || matches!(name.as_str(), "." | ".." | ".exe")
+        || name.contains(['"', '\r', '\n'])
+    {
+        return None;
+    }
+    if !name.ends_with(".exe") {
+        name.push_str(".exe");
+    }
+    Some(name)
+}
+
+fn normalize_blacklist<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    names
+        .into_iter()
+        .filter_map(normalize_blacklist_name)
+        .filter(|name| seen.insert(name.clone()))
+        .collect()
+}
+
+fn parse_blacklist(value: &str) -> Vec<String> {
+    // A quoted path may itself contain commas or semicolons.
+    let mut quoted = false;
+    normalize_blacklist(value.split(|ch| {
+        if ch == '"' {
+            quoted = !quoted;
+        }
+        !quoted && matches!(ch, ',' | ';')
+    }))
+}
+
+impl AppConfig {
+    pub fn blacklists(&self, process: &str) -> bool {
+        normalize_blacklist_name(process).is_some_and(|name| self.blacklist.contains(&name))
+    }
+}
+
 pub fn format_hotkey(h: HotkeyBinding) -> String {
     let mut v = Vec::new();
     if h.modifiers & 2 != 0 {
@@ -97,7 +147,46 @@ pub fn save_at(path: &Path, c: &AppConfig) -> io::Result<()> {
     if let Some(d) = path.parent() {
         fs::create_dir_all(d)?
     }
-    fs::write(path,format!("[MochiShot]\r\nCaptureMod={}\r\nCaptureVk={}\r\nQuickFullMod={}\r\nQuickFullVk={}\r\nAutoStart={}\r\nAutoCopy={}\r\nShowMagnifier={}\r\nWindowAutoSnap={}\r\nThemeMode={}\r\nSeedAccent={}\r\nGlassMode={}\r\nSaveFormat={}\r\nStrokeSize={}\r\nMosaicSize={}\r\nColorHex={}\r\n",c.capture_hotkey.modifiers as i64,c.capture_hotkey.vk as i64,c.pin_clipboard_hotkey.modifiers as i64,c.pin_clipboard_hotkey.vk as i64,c.auto_start_on_boot as i64,c.auto_copy_on_capture as i64,c.show_magnifier as i64,c.window_auto_snap as i64,c.theme_mode as i64,c.seed_accent as i64,c.glass_mode as i64,c.default_save_format as i64,c.default_stroke_size as i64,c.default_mosaic_size as i64,c.default_color_hex as i64))
+    let blacklist = normalize_blacklist(c.blacklist.iter().map(String::as_str))
+        .into_iter()
+        .map(|name| {
+            if name.contains([',', ';']) {
+                format!("\"{name}\"")
+            } else {
+                name
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    fs::write(
+        path,
+        format!(
+            concat!(
+            "[MochiShot]\r\nCaptureMod={}\r\nCaptureVk={}\r\nQuickFullMod={}\r\nQuickFullVk={}\r\n",
+            "AutoStart={}\r\nAutoCopy={}\r\nShowMagnifier={}\r\nWindowAutoSnap={}\r\n",
+            "IgnoreFullscreenGame={}\r\nBlacklist={}\r\n",
+            "ThemeMode={}\r\nSeedAccent={}\r\nGlassMode={}\r\nSaveFormat={}\r\n",
+            "StrokeSize={}\r\nMosaicSize={}\r\nColorHex={}\r\n"
+        ),
+            c.capture_hotkey.modifiers,
+            c.capture_hotkey.vk,
+            c.pin_clipboard_hotkey.modifiers,
+            c.pin_clipboard_hotkey.vk,
+            c.auto_start_on_boot as u8,
+            c.auto_copy_on_capture as u8,
+            c.show_magnifier as u8,
+            c.window_auto_snap as u8,
+            c.ignore_fullscreen_game as u8,
+            blacklist,
+            c.theme_mode,
+            c.seed_accent,
+            c.glass_mode,
+            c.default_save_format,
+            c.default_stroke_size,
+            c.default_mosaic_size,
+            c.default_color_hex
+        ),
+    )
 }
 pub fn load_at(path: &Path) -> AppConfig {
     let mut c = AppConfig::default();
@@ -116,6 +205,22 @@ pub fn load_at(path: &Path) -> AppConfig {
         }
         if let Some((key, s)) = l.split_once('=') {
             let key = key.trim();
+            if key.eq_ignore_ascii_case("Blacklist") {
+                c.blacklist = parse_blacklist(s);
+                continue;
+            }
+            if key.eq_ignore_ascii_case("IgnoreFullscreenGame")
+                || key.eq_ignore_ascii_case("ignore_fullscreen_game")
+            {
+                if let Ok(value) = s.trim().parse::<u32>() {
+                    c.ignore_fullscreen_game = value != 0;
+                } else if s.trim().eq_ignore_ascii_case("false") {
+                    c.ignore_fullscreen_game = false;
+                } else if s.trim().eq_ignore_ascii_case("true") {
+                    c.ignore_fullscreen_game = true;
+                }
+                continue;
+            }
             if key.eq_ignore_ascii_case("AutoStart") || key.eq_ignore_ascii_case("auto_start") {
                 c.auto_start_on_boot = s.trim().eq_ignore_ascii_case("true")
                     || s.trim().parse::<u32>().is_ok_and(|v| v != 0);
@@ -281,6 +386,39 @@ pub fn set_autostart(enabled: bool) -> io::Result<()> {
     }
     Ok(())
 }
+#[test]
+fn capture_filters_roundtrip() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("mochi-filters-{}.ini", std::process::id()));
+    fs::write(&path, "[MochiShot]\nAutoCopy=0\n")?;
+    let mut config = load_at(&path);
+    assert!(config.ignore_fullscreen_game && config.blacklist.is_empty());
+    config.blacklist = vec![r"C:\Games\CS2.EXE".into(), "cs2".into(), "A,B;C.exe".into()];
+    for enabled in [false, true] {
+        config.ignore_fullscreen_game = enabled;
+        save_at(&path, &config)?;
+        let restored = load_at(&path);
+        assert_eq!(restored.ignore_fullscreen_game, enabled);
+        assert_eq!(restored.blacklist, ["cs2.exe", "a,b;c.exe"]);
+        assert!(!restored.auto_copy_on_capture);
+    }
+    fs::remove_file(path)
+}
+
+#[test]
+fn process_names_and_matching() {
+    let config = AppConfig {
+        blacklist: parse_blacklist(
+            r#""C:\My Games\Cs2.EXE"; cs2, , D:/工具/玩家, My.Game,玩家.exe"#,
+        ),
+        ..Default::default()
+    };
+    assert_eq!(config.blacklist, ["cs2.exe", "玩家.exe", "my.game.exe"]);
+    assert!(config.blacklists(r"D:\bin\CS2.eXe"));
+    assert!(config.blacklists("MY.GAME"));
+    assert!(!config.blacklists("cs20.exe"));
+    assert!(!config.blacklists(""));
+}
+
 #[test]
 fn startup_sync() -> io::Result<()> {
     let exe = r"C:\new\MochiShot.exe";
