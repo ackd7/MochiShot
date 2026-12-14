@@ -13,22 +13,30 @@ permissions:
 
 jobs:
   build-windows-x64:
-    name: Build Windows x64 (MSVC C++20)
+    name: Build Windows x64 (Rust Native)
     runs-on: windows-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Configure CMake (Release x64)
-        run: cmake -S . -B build -A x64
+      - name: Setup Rust stable (MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
 
-      - name: Build MochiShot (Release)
-        run: cmake --build build --config Release --parallel
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust Unit Tests
+        run: cargo test --locked
+
+      - name: Build MochiShot (Release x64)
+        run: cargo build --release --locked
 
       - name: Run Automated Self-Test Suite
         run: |
-          $p = Start-Process -FilePath "build\Release\MochiShot.exe" -ArgumentList "--self-test" -Wait -PassThru
+          $p = Start-Process -FilePath "target\release\MochiShot.exe" -ArgumentList "--self-test" -Wait -PassThru
           if ($p.ExitCode -ne 0) {
             Write-Error "MochiShot --self-test failed with exit code $($p.ExitCode)"
             exit $p.ExitCode
@@ -44,8 +52,8 @@ jobs:
           $exeName = "MochiShot-$tag-win-x64.exe"
           $zipName = "MochiShot-$tag-win-x64-portable.zip"
 
-          Copy-Item "build\Release\MochiShot.exe" "dist\$exeName"
-          Copy-Item "build\Release\MochiShot.exe" "stage\MochiShot.exe"
+          Copy-Item "target\release\MochiShot.exe" "dist\$exeName"
+          Copy-Item "target\release\MochiShot.exe" "stage\MochiShot.exe"
           Copy-Item "README.md" "stage\README.md"
           Copy-Item "LICENSE" "stage\LICENSE"
 
@@ -74,18 +82,23 @@ jobs:
           name: "MochiShot ${{ github.ref_name }}"
           generate_release_notes: true
           body: |
-            ## ✨ MochiShot ${{ github.ref_name }}
+            ## ✨ MochiShot ${{ github.ref_name }} (Rust 原生重构版)
 
-            轻量级原生 Windows 液态玻璃截图与批注工具（设计灵感与 G2 连续曲率圆角 / 液态玻璃着色器配方致敬 [feice11/mochi-compose](https://github.com/feice11/mochi-compose)）。
+            超轻量级纯原生 Rust Windows 截图与批注工具，功能对标 [mg-chao/snow-shot](https://github.com/mg-chao/snow-shot)，UI 美学与 G2 连续曲率圆角 / 液态玻璃致敬 [feice11/mochi-compose](https://github.com/feice11/mochi-compose)。
 
             ### 📦 下载说明
-            - **`MochiShot-${{ github.ref_name }}-win-x64.exe`**：单文件免安装独立可执行程序（约 400 KB，静态链接，无需安装任何运行库，双击即可使用）
+            - **`MochiShot-${{ github.ref_name }}-win-x64.exe`**：单文件免安装独立可执行程序（零 WebView2 / 零 JVM 依赖，双击即用）
             - **`MochiShot-${{ github.ref_name }}-win-x64-portable.zip`**：便携压缩包（含可执行文件、说明文档与开源协议）
             - **`SHA256SUMS.txt`**：文件完整性校验值
 
-            ### 🚀 核心亮点
-            - **极致轻量**：纯原生 C++20 + Direct3D 11 + Direct2D 1.1 编写，体积仅 ~400 KB，后台托盘驻留物理内存仅 **~2–5 MB**
-            - **Mochi 液态玻璃 UI**：实时 HLSL 像素着色器透镜折射、色散、多级 Mip 磨砂模糊、Fresnel 镜面边缘高光、G2 连续曲率超椭圆圆角与 240Hz 弹簧果冻动效
-            - **丰富截图后批注**：自由画笔、荧光笔、G2 圆角框、椭圆、流线几何箭头、递增序号标、中文输入法文字、网格对齐马赛克、高斯模糊遮挡、撤销/重做、桌面悬浮贴图（`T`）
-            - **自定义全局快捷键 & 无感开机自启**：交互式热键录制、一键开启登录静默驻留托盘、多显示器 Per-Monitor DPI v2 像素级适配
+            ### 🚀 v2.0.0 核心升级
+            - **纯原生 Rust 重构**：基于 `windows-rs` + Direct3D 11 + Direct2D 1.1 + DirectWrite + WIC + WinRT OCR，后台托盘空闲自动挂起释放 GPU 驱动缓冲，极致低内存驻留
+            - **对标 Snow Shot 核心截图功能**：
+              - 多显示器 Per-Monitor DPI v2 捕获 + DWM 智能窗口吸附 + 方向键 `1px` 微调
+              - 11×11 实时像素放大镜与取色器（`C` 复制、`Shift` 切换 HEX/RGB）
+              - 完整批注工具（无弹出动画原地清晰呈现）：自由画笔、荧光笔（不叠黑）、直线、流线箭头、G2 圆角框、椭圆、序号标、中文 IME 文字、马赛克、高斯模糊、橡皮擦、撤销/重做
+              - **滚动长截图（`L`）**：自动/手动滚轮帧重叠匹配拼接去重
+              - **离线 OCR（`O`）**：调用 Windows 原生离线 WinRT `OcrEngine`，中英文免模型下载即刻识别复制
+              - **桌面悬浮贴图（`T`）**：滚轮缩放、Ctrl+滚轮调透明度、右键支持复制/离线 OCR/另存为
+            - **Mochi UI 修复与打磨**：高对比度可拖拽 `64×28` 胶囊拨动开关、液态拖尾分段选择器、三色分区主题色圆盘、自定义全局热键录制与无权限开机自启，彻底移除底部内存栏
           files: dist/*

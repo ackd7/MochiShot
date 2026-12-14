@@ -1,0 +1,23 @@
+﻿#[derive(Clone,Copy,Debug,PartialEq)] pub struct HotkeyBinding{pub modifiers:u32,pub vk:u32}
+#[derive(Clone,Debug)] pub struct AppConfig{pub capture_hotkey:HotkeyBinding,pub pin_clipboard_hotkey:HotkeyBinding,pub auto_start_on_boot:bool,pub auto_copy_on_capture:bool,pub show_magnifier:bool,pub window_auto_snap:bool,pub theme_mode:i32,pub seed_accent:i32,pub glass_mode:i32,pub default_save_format:i32,pub default_stroke_size:i32,pub default_mosaic_size:i32,pub default_color_hex:u32}
+impl Default for AppConfig{fn default()->Self{Self{capture_hotkey:HotkeyBinding{modifiers:1,vk:65},pin_clipboard_hotkey:HotkeyBinding{modifiers:5,vk:65},auto_start_on_boot:false,auto_copy_on_capture:true,show_magnifier:true,window_auto_snap:true,theme_mode:0,seed_accent:0,glass_mode:0,default_save_format:0,default_stroke_size:4,default_mosaic_size:14,default_color_hex:0xFF3B30}}}
+pub fn format_hotkey(h:HotkeyBinding)->String{let mut v=Vec::new();if h.modifiers&2!=0{v.push("Ctrl")};if h.modifiers&1!=0{v.push("Alt")};if h.modifiers&4!=0{v.push("Shift")};if h.modifiers&8!=0{v.push("Win")};let key=match h.vk{48..=57|65..=90=>(h.vk as u8 as char).to_string(),112..=135=>format!("F{}",h.vk-111),13=>"Enter".into(),32=>"Space".into(),44=>"Print Screen".into(),27=>"Esc".into(),k=>format!("VK {k:02X}")};v.push(&key);v.join(" + ")}
+pub fn config_path()->std::path::PathBuf{std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_default().join("MochiShot/config.ini")}
+
+use windows::{core::w,Win32::{Foundation::*,System::{Registry::*,ProcessStatus::EmptyWorkingSet,Threading::GetCurrentProcess}}};
+use std::{io,path::Path,fs,os::windows::ffi::OsStrExt};
+pub fn save_config(c:&AppConfig)->io::Result<()>{save_at(&config_path(),c)}
+pub fn load_config()->AppConfig{load_at(&config_path())}
+pub fn save_at(path:&Path,c:&AppConfig)->io::Result<()>{if let Some(d)=path.parent(){fs::create_dir_all(d)?}
+fs::write(path,format!("[MochiShot]\r\nCaptureMod={}\r\nCaptureVk={}\r\nQuickFullMod={}\r\nQuickFullVk={}\r\nAutoStart={}\r\nAutoCopy={}\r\nShowMagnifier={}\r\nWindowAutoSnap={}\r\nThemeMode={}\r\nSeedAccent={}\r\nGlassMode={}\r\nSaveFormat={}\r\nStrokeSize={}\r\nMosaicSize={}\r\nColorHex={}\r\n",c.capture_hotkey.modifiers as i64,c.capture_hotkey.vk as i64,c.pin_clipboard_hotkey.modifiers as i64,c.pin_clipboard_hotkey.vk as i64,c.auto_start_on_boot as i64,c.auto_copy_on_capture as i64,c.show_magnifier as i64,c.window_auto_snap as i64,c.theme_mode as i64,c.seed_accent as i64,c.glass_mode as i64,c.default_save_format as i64,c.default_stroke_size as i64,c.default_mosaic_size as i64,c.default_color_hex as i64))}
+pub fn load_at(path:&Path)->AppConfig{let mut c=AppConfig::default();let mut active=false;
+for l in fs::read_to_string(path).unwrap_or_default().lines().map(str::trim){if l.starts_with('['){active=l.eq_ignore_ascii_case("[MochiShot]");continue}if !active{continue}
+if let Some((key,s))=l.split_once('='){if let Ok(n)=s.trim().parse::<u32>(){match key.trim(){"CaptureMod"=>c.capture_hotkey.modifiers=n,"CaptureVk"=>c.capture_hotkey.vk=n,"QuickFullMod"=>c.pin_clipboard_hotkey.modifiers=n,"QuickFullVk"=>c.pin_clipboard_hotkey.vk=n,"AutoStart"=>c.auto_start_on_boot=n!=0,"AutoCopy"=>c.auto_copy_on_capture=n!=0,"ShowMagnifier"=>c.show_magnifier=n!=0,"WindowAutoSnap"=>c.window_auto_snap=n!=0,"ThemeMode"=>c.theme_mode=n.clamp(0,2) as i32,"SeedAccent"=>c.seed_accent=n.clamp(0,4) as i32,"GlassMode"=>c.glass_mode=n.clamp(0,2) as i32,"SaveFormat"=>c.default_save_format=n.clamp(0,1) as i32,"StrokeSize"=>c.default_stroke_size=n.clamp(1,32) as i32,"MosaicSize"=>c.default_mosaic_size=n.clamp(4,48) as i32,"ColorHex"=>c.default_color_hex=n,_=>()}}}}c}
+pub fn set_autostart(enabled:bool,silent:bool)->io::Result<()>{
+let mut cmd=vec![34u16];cmd.extend(std::env::current_exe()?.as_os_str().encode_wide());cmd.extend(if silent{"\" --silent\0"}else{"\"\0"}.encode_utf16());
+unsafe{let mut key=HKEY::default();RegCreateKeyExW(HKEY_CURRENT_USER,w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),0,None,REG_OPTION_NON_VOLATILE,KEY_SET_VALUE,None,&mut key,None).ok()?;
+let name=w!("MochiShot");let result=if enabled{RegSetValueExW(key,name,0,REG_SZ,Some(std::slice::from_raw_parts(cmd.as_ptr().cast(),cmd.len()*2)))}else{RegDeleteValueW(key,name)};
+let _=RegCloseKey(key);if enabled||result!=ERROR_FILE_NOT_FOUND{result.ok()?}Ok(())}}
+pub fn is_windows_dark_theme_active()->bool{unsafe{let mut value=1u32;RegGetValueW(HKEY_CURRENT_USER,w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),w!("AppsUseLightTheme"),RRF_RT_REG_DWORD,None,Some((&raw mut value).cast()),Some(&mut 4)).is_ok()&&value==0}}
+pub fn trim_process_memory(){unsafe{let _=EmptyWorkingSet(GetCurrentProcess());}}
+
