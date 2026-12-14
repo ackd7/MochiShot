@@ -47,6 +47,7 @@ const WM_TRAYICON: u32 = WM_APP + 10;
 const WM_MOCHI_ACTIVATE_EXIST: u32 = WM_APP + 11;
 
 const TRAY_RETRY_TIMER: usize = 1;
+const APP_ICON_RESOURCE_ID: usize = 1;
 
 const HOTKEY_ID_CAPTURE: i32 = 1001;
 const HOTKEY_ID_QUICKFULL: i32 = 1002;
@@ -328,6 +329,14 @@ unsafe extern "system" fn tray_host_wnd_proc(
 }
 
 fn run_self_test() -> i32 {
+    // The release executable must carry the application icon under the shared resource ID.
+    unsafe {
+        let Ok(module) = GetModuleHandleW(None) else { return 30; };
+        let icon = LoadImageW(module, PCWSTR(APP_ICON_RESOURCE_ID as *const u16), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+        let Ok(icon) = icon else { return 30; };
+        let _ = DestroyIcon(HICON(icon.0));
+    }
     // 1. Spring physics convergence
     let mut sp = theme::MochiSpring::new(0.0);
     sp.target = 1.0;
@@ -445,19 +454,22 @@ fn main() {
         let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         TASKBAR_RESTART_MSG.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
 
-        let icon = LoadIconW(hinstance, PCWSTR(101 as *const u16))
-            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
-            .unwrap_or_default();
+        let icon = LoadImageW(hinstance, PCWSTR(APP_ICON_RESOURCE_ID as *const u16), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR)
+            .map(|h| HICON(h.0)).unwrap_or_default();
+        if icon.is_invalid() { let _ = CloseHandle(hmutex); return; }
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(tray_host_wnd_proc),
             hInstance: hinstance,
             hIcon: icon,
+            hIconSm: icon,
             lpszClassName: TRAY_HOST_CLASS,
             ..Default::default()
         };
         if RegisterClassExW(&wc) == 0 {
+            let _ = DestroyIcon(icon);
             let _ = CloseHandle(hmutex);
             return;
         }
