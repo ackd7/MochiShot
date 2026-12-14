@@ -2,6 +2,7 @@
 
 mod capture;
 mod config;
+mod dpi;
 mod g2;
 mod glass;
 mod icons;
@@ -45,6 +46,8 @@ const MUTEX_NAME: PCWSTR = w!("Local\\MochiShot_SingleInstance_Mutex");
 const WM_TRAYICON: u32 = WM_APP + 10;
 const WM_MOCHI_ACTIVATE_EXIST: u32 = WM_APP + 11;
 
+const TRAY_RETRY_TIMER: usize = 1;
+
 const HOTKEY_ID_CAPTURE: i32 = 1001;
 const HOTKEY_ID_QUICKFULL: i32 = 1002;
 
@@ -82,7 +85,6 @@ struct AppRuntime {
     nid: NOTIFYICONDATAW,
     tray_added: bool,
     config: config::AppConfig,
-    engine: Rc<RefCell<glass::LiquidGlassEngine>>,
     overlay: RefCell<overlay::CaptureOverlay>,
     settings: settings::SettingsWindow,
 }
@@ -140,14 +142,24 @@ impl AppRuntime {
         }
     }
 
-    fn update_tray_tooltip(&mut self) {
-        if !self.tray_added {
-            return;
+    fn add_tray_icon(&mut self) {
+        unsafe {
+            self.tray_added = Shell_NotifyIconW(NIM_ADD, &self.nid).as_bool()
+                || Shell_NotifyIconW(NIM_MODIFY, &self.nid).as_bool();
+            if self.tray_added {
+                let _ = KillTimer(self.host_hwnd, TRAY_RETRY_TIMER);
+            } else {
+                // Explorer may still be starting at logon.
+                SetTimer(self.host_hwnd, TRAY_RETRY_TIMER, 2000, None);
+            }
         }
+    }
+
+    fn update_tray_tooltip(&mut self) {
         let tip = format!("MochiShot 截图 ({})", config::format_hotkey(self.config.capture_hotkey));
         fill_wide_tip(&mut self.nid.szTip, &tip);
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &self.nid);
+        if self.tray_added {
+            unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &self.nid); }
         }
     }
 
@@ -170,7 +182,9 @@ impl AppRuntime {
                 let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_CLOSEPINS as usize, w!("关闭全部桌面贴图"));
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let auto_flag = if self.config.auto_start_on_boot {
+            let enabled = config::load_config().auto_start_on_boot;
+            self.settings.update_autostart(enabled);
+            let auto_flag = if enabled {
                 MF_STRING | MF_CHECKED
             } else {
                 MF_STRING | MF_UNCHECKED
@@ -207,17 +221,23 @@ impl AppRuntime {
                     pin::close_all_pin_windows();
                 }
                 IDM_TRAY_AUTOSTART => {
-                    let next = !self.config.auto_start_on_boot;
-                    if config::set_autostart(next, true).is_ok() {
-                        self.config.auto_start_on_boot = next;
-                        let _ = config::save_config(&self.config);
+                    let mut cfg = config::load_config();
+                    let next = !enabled;
+                    if let Err(err) = config::set_autostart(next) {
+                        let message = to_wide(&format!("开机自启更改失败：{err}"));
+                        MessageBoxW(self.host_hwnd, PCWSTR(message.as_ptr()), w!("MochiShot"), MB_ICONERROR);
+                    } else {
+                        cfg.auto_start_on_boot = next;
+                        self.settings.update_autostart(next);
+                        let _ = config::save_config(&cfg);
                     }
                 }
                 IDM_TRAY_SETTINGS => {
                     self.settings.show_or_activate();
                 }
                 IDM_TRAY_EXIT => {
-                    let _ = DestroyWindow(self.host_hwnd);
+                    // Release the menu's mutable borrow before WM_DESTROY cleans up the tray.
+                    let _ = PostMessageW(self.host_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
                 _ => {}
             }
@@ -232,13 +252,13 @@ unsafe extern "system" fn tray_host_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let restart_msg = TASKBAR_RESTART_MSG.load(Ordering::Relaxed);
-    if restart_msg != 0 && msg == restart_msg {
+    if (restart_msg != 0 && msg == restart_msg)
+        || (msg == WM_TIMER && wparam.0 == TRAY_RETRY_TIMER)
+    {
         APP.with(|cell| {
             if let Some(rc) = cell.borrow().as_ref() {
-                if let Ok(app) = rc.try_borrow() {
-                    if app.tray_added {
-                        let _ = Shell_NotifyIconW(NIM_ADD, &app.nid);
-                    }
+                if let Ok(mut app) = rc.try_borrow_mut() {
+                    app.add_tray_icon();
                 }
             }
         });
@@ -272,22 +292,8 @@ unsafe extern "system" fn tray_host_wnd_proc(
                         };
                     }
                 });
-            } else if ev == WM_LBUTTONUP {
-                APP.with(|cell| {
-                    if let Some(rc) = cell.borrow().as_ref() {
-                        if let Ok(app) = rc.try_borrow() {
-                            app.settings.show_or_activate();
-                        }
-                    }
-                });
-            } else if ev == WM_LBUTTONDBLCLK {
-                APP.with(|cell| {
-                    if let Some(rc) = cell.borrow().as_ref() {
-                        if let Ok(app) = rc.try_borrow() {
-                            let _ = app.overlay.borrow_mut().start_capture_session();
-                        }
-                    }
-                });
+            } else if matches!(ev, WM_LBUTTONUP | WM_LBUTTONDBLCLK) {
+                let _ = PostMessageW(hwnd, WM_MOCHI_ACTIVATE_EXIST, WPARAM(0), LPARAM(0));
             }
             LRESULT(0)
         }
@@ -300,18 +306,6 @@ unsafe extern "system" fn tray_host_wnd_proc(
                 }
             });
             LRESULT(0)
-        }
-        WM_SETTINGCHANGE => {
-            APP.with(|cell| {
-                if let Some(rc) = cell.borrow().as_ref() {
-                    if let Ok(app) = rc.try_borrow() {
-                        if !app.overlay.borrow().is_active() && !app.settings.is_open() {
-                            app.engine.borrow_mut().suspend_gpu();
-                        }
-                    }
-                }
-            });
-            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
             let _ = UnregisterHotKey(hwnd, HOTKEY_ID_CAPTURE);
@@ -422,19 +416,28 @@ fn main() {
         std::process::exit(run_self_test());
     }
 
-    let silent_boot = args.iter().any(|a| a == "--silent");
+    let silent_boot = args.iter().any(|a| a.eq_ignore_ascii_case("--silent"));
     let immediate_capture = args.iter().any(|a| a == "--capture");
 
     unsafe {
-        let hmutex = CreateMutexW(None, true, MUTEX_NAME).ok();
+        // Keep the handle alive for the message loop. We only need the named object's existence.
+        let Ok(hmutex) = CreateMutexW(None, false, MUTEX_NAME) else {
+            return;
+        };
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(existing) = FindWindowW(TRAY_HOST_CLASS, PCWSTR::null()) {
-                if !existing.is_invalid() {
-                    let _ = PostMessageW(existing, WM_MOCHI_ACTIVATE_EXIST, WPARAM(0), LPARAM(0));
+            let _ = CloseHandle(hmutex);
+            if !silent_boot {
+                // Concurrent launches can reach the mutex before the host has been created.
+                for _ in 0..40 {
+                    if let Ok(existing) = FindWindowW(TRAY_HOST_CLASS, PCWSTR::null()) {
+                        let mut pid = 0;
+                        GetWindowThreadProcessId(existing, Some(&mut pid));
+                        let _ = AllowSetForegroundWindow(pid);
+                        let _ = PostMessageW(existing, WM_MOCHI_ACTIVATE_EXIST, WPARAM(0), LPARAM(0));
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                 }
-            }
-            if let Some(m) = hmutex {
-                let _ = CloseHandle(m);
             }
             return;
         }
@@ -454,7 +457,10 @@ fn main() {
             lpszClassName: TRAY_HOST_CLASS,
             ..Default::default()
         };
-        RegisterClassExW(&wc);
+        if RegisterClassExW(&wc) == 0 {
+            let _ = CloseHandle(hmutex);
+            return;
+        }
 
         let Ok(host_hwnd) = CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -470,25 +476,11 @@ fn main() {
             hinstance,
             None,
         ) else {
-            if let Some(m) = hmutex {
-                let _ = CloseHandle(m);
-            }
+            let _ = CloseHandle(hmutex);
             return;
         };
 
         let cfg = config::load_config();
-        let Ok(mut engine_raw) = glass::LiquidGlassEngine::new() else {
-            let _ = DestroyWindow(host_hwnd);
-            if let Some(m) = hmutex {
-                let _ = CloseHandle(m);
-            }
-            return;
-        };
-        if silent_boot {
-            engine_raw.suspend_gpu();
-        }
-        let engine = Rc::new(RefCell::new(engine_raw));
-
         let cbs = settings::SettingsCallbacks {
             on_rebind_hotkeys: Some(Box::new(|cap, full| {
                 APP.with(|cell| {
@@ -509,13 +501,10 @@ fn main() {
                     }
                 });
             })),
-            on_quit_app: Some(Box::new(move || {
-                let _ = DestroyWindow(host_hwnd);
-            })),
         };
-        let settings_win = settings::SettingsWindow::with_engine(cbs, engine.clone());
+        let settings_win = settings::SettingsWindow::new(cbs);
 
-        let mut nid = NOTIFYICONDATAW {
+        let nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: host_hwnd,
             uID: 1,
@@ -524,16 +513,12 @@ fn main() {
             hIcon: icon,
             ..Default::default()
         };
-        let tip = format!("MochiShot 截图 ({})", config::format_hotkey(cfg.capture_hotkey));
-        fill_wide_tip(&mut nid.szTip, &tip);
-        let tray_added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
 
         let runtime = Rc::new(RefCell::new(AppRuntime {
             host_hwnd,
             nid,
-            tray_added,
+            tray_added: false,
             config: cfg.clone(),
-            engine: engine.clone(),
             overlay: RefCell::new(overlay::CaptureOverlay::default()),
             settings: settings_win,
         }));
@@ -542,25 +527,11 @@ fn main() {
             *cell.borrow_mut() = Some(runtime.clone());
         });
 
-        // Register idle GPU suspend callback when both Settings & Overlay are closed
-        let idle_engine = engine.clone();
-        engine.borrow_mut().set_idle_check_callback(move || {
-            APP.with(|cell| {
-                if let Some(rc) = cell.borrow().as_ref() {
-                    if let Ok(app) = rc.try_borrow() {
-                        if !app.overlay.borrow().is_active() && !app.settings.is_open() {
-                            if let Ok(mut eng) = idle_engine.try_borrow_mut() {
-                                eng.suspend_gpu();
-                            }
-                        }
-                    }
-                }
-            });
-        });
-
         runtime
             .borrow_mut()
             .rebind_hotkeys(cfg.capture_hotkey, cfg.pin_clipboard_hotkey);
+
+        runtime.borrow_mut().add_tray_icon();
 
         if immediate_capture {
             let _ = runtime.borrow().overlay.borrow_mut().start_capture_session();
@@ -571,7 +542,7 @@ fn main() {
         }
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -580,9 +551,7 @@ fn main() {
         APP.with(|cell| {
             *cell.borrow_mut() = None;
         });
-        if let Some(m) = hmutex {
-            let _ = CloseHandle(m);
-        }
+        let _ = CloseHandle(hmutex);
     }
 }
 

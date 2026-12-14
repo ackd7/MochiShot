@@ -170,24 +170,16 @@ impl Drop for Gpu {
 pub struct LiquidGlassEngine {
     gpu: Option<Gpu>,
     pub write: IDWriteFactory,
-    idle: Option<Box<dyn Fn()>>,
     pub wic: IWICImagingFactory,
     _com: crate::Com,
 }
 impl LiquidGlassEngine {
-    pub fn set_idle_check_callback(&mut self, callback: impl Fn() + 'static) {
-        self.idle = Some(Box::new(callback));
-    }
-    pub fn notify_window_closed(&self) {
-        if let Some(check) = &self.idle { check(); }
-    }
     pub fn new() -> Result<Self> {
         unsafe {
             let com = crate::Com::new()?;
             Ok(Self {
-                gpu: Some(Gpu::init()?),
+                gpu: None,
                 write: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
-                idle: None,
                 wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?,
                 _com: com,
             })
@@ -356,5 +348,16 @@ impl LiquidGlassEngine {
     pub fn suspend_gpu(&mut self) {
         self.gpu = None;
         crate::config::trim_process_memory()
+    }
+}
+
+#[cfg(test)]
+mod lazy_tests {
+    use super::*;
+
+    #[test]
+    fn defers_device_until_window() {
+        let e = LiquidGlassEngine::new().unwrap();
+        assert!(e.gpu.is_none());
     }
 }

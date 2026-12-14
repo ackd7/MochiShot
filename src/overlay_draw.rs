@@ -451,38 +451,116 @@ pub fn render_cropped_result(
     }
     Some((data, w as i32, h as i32))
 }
-fn glass(rt: &Rt, r: R) -> Result<()> {
-    let bounds = box_rect(r);
-    g2::draw_thumb_contact_shadow(rt, bounds)?;
-    g2::fill_g2_round_rect(rt, bounds, 17., color([229, 239, 255, 205]))?;
-    g2::fill_g2_round_rect(
-        rt,
-        box_rect(rect(
-            r.left + 2.,
-            r.top + 2.,
-            r.right - r.left - 4.,
-            (r.bottom - r.top) * 0.46,
-        )),
-        15.,
-        color([255, 255, 255, 78]),
-    )?;
-    g2::stroke_g2_round_rect(rt, bounds, 17., 1.2, color([255, 255, 255, 230]))
+/// Only overlay controls use this scale. All rectangles, including hit areas,
+/// stay in the same image-local physical pixels as the cursor and selection.
+#[derive(Clone, Copy)]
+pub struct Ui {
+    pub area: R,
+    pub scale: f32,
 }
-pub struct ToolbarHits {
-    pub buttons: Vec<(MochiIcon, R)>,
-    pub swatches: Vec<(Color, R)>,
-    pub slider: R,
+
+fn center(r: R) -> P {
+    P {
+        x: (r.left + r.right) * 0.5,
+        y: (r.top + r.bottom) * 0.5,
+    }
 }
-/// The normalized slider controls stroke size or filter strength for the current tool.
-pub fn build_and_draw_toolbars(
-    rt: &Rt,
-    dw: &IDWriteFactory,
-    selection: R,
-    active: MochiIcon,
-    chosen: Color,
-    value: f32,
-) -> Result<ToolbarHits> {
-    unsafe {
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hit {
+    Tool(MochiIcon),
+    Swatch(Color),
+    Slider,
+    Panel,
+}
+
+pub struct Toolbars {
+    pub main: R,
+    pub properties: R,
+    buttons: Vec<(MochiIcon, R)>,
+    swatches: Vec<(Color, R)>,
+    slider: R,
+    track: R,
+    separators: Vec<R>,
+}
+
+impl Toolbars {
+    pub fn hit(&self, p: (i32, i32)) -> Option<Hit> {
+        use crate::overlay::inside;
+        for &(icon, r) in &self.buttons {
+            if inside(r, p) {
+                return Some(Hit::Tool(icon));
+            }
+        }
+        for &(c, r) in &self.swatches {
+            if inside(r, p) {
+                return Some(Hit::Swatch(c));
+            }
+        }
+        if inside(self.slider, p) {
+            return Some(Hit::Slider);
+        }
+        (inside(self.main, p) || inside(self.properties, p)).then_some(Hit::Panel)
+    }
+    pub fn value_at(&self, x: f32) -> f32 {
+        ((x - self.track.left) / (self.track.right - self.track.left)).clamp(0., 1.)
+    }
+}
+
+pub struct Panel {
+    pub bounds: R,
+    pub primary: R,
+    pub close: R,
+}
+
+impl Ui {
+    pub fn new(area: R, dpi_scale: f32) -> Self {
+        // Last resort for work areas smaller than the 7-column, 3-row layout.
+        let scale = dpi_scale
+            .clamp(1., 3.)
+            .min((area.right - area.left) / 318.)
+            .min((area.bottom - area.top) / 246.);
+        Self { area, scale }
+    }
+
+    fn place(self, x: f32, y: f32, w: f32, h: f32) -> R {
+        let a = self.area;
+        let pad = 6. * self.scale;
+        let w = w.min(a.right - a.left - 2. * pad);
+        let h = h.min(a.bottom - a.top - 2. * pad);
+        rect(
+            x.clamp(a.left + pad, (a.right - pad - w).max(a.left + pad)),
+            y.clamp(a.top + pad, (a.bottom - pad - h).max(a.top + pad)),
+            w,
+            h,
+        )
+    }
+    pub fn ocr(self) -> Panel {
+        let s = self.scale;
+        let c = center(self.area);
+        let r = self.place(c.x - 300. * s, c.y - 180. * s, 600. * s, 360. * s);
+        let button = |offset| rect(r.right - offset * s, r.bottom - 52. * s, 80. * s, 40. * s);
+        Panel {
+            bounds: r,
+            primary: button(94.),
+            close: button(184.),
+        }
+    }
+    pub fn scroll(self) -> Panel {
+        let s = self.scale;
+        let r = self.place(
+            center(self.area).x - 170. * s,
+            self.area.top + 8. * s,
+            340. * s,
+            56. * s,
+        );
+        Panel {
+            bounds: r,
+            primary: rect(r.right - 90. * s, r.top + 8. * s, 80. * s, 40. * s),
+            close: R::default(),
+        }
+    }
+    pub fn toolbars(self, selection: R) -> Toolbars {
         use MochiIcon::*;
         let icons = [
             CursorMove,
@@ -507,66 +585,62 @@ pub fn build_and_draw_toolbars(
             CloseCross,
             CheckCopy,
         ];
-        let viewport = rt.GetSize();
-        let cell = ((viewport.width - 36.) / 21.).clamp(4., 36.);
-        let width = cell * 21. + 28.;
-        let x = (selection.right - width)
-            .min(viewport.width - width - 4.)
-            .max(4.);
-        let below = selection.bottom + 110. <= viewport.height;
-        let y = if below {
-            selection.bottom + 8.
-        } else if selection.top >= 110. {
-            selection.top - 102.
+        let s = self.scale;
+        let available = (self.area.right - self.area.left) / s - 12.;
+        // Keep full-size targets on portrait and low-resolution monitors.
+        const CELL: f32 = 42.;
+        const PADDING: f32 = 6.;
+        const SEPARATOR: f32 = 8.;
+        let row_width = |cols: usize| 2. * PADDING + CELL * cols as f32;
+        let cols = if available >= row_width(icons.len()) + 2. * SEPARATOR {
+            21
+        } else if available >= row_width(12) {
+            12
+        } else if available >= row_width(11) {
+            11
         } else {
-            (viewport.height - 102.).max(0.)
+            7
         };
-        glass(rt, rect(x, y, width, 46.))?;
-        let mut buttons = Vec::new();
-        let mut left = x + 6.;
-        let dark = brush(rt, DARK)?;
-        let light = brush(rt, WHITE)?;
+        let rows = icons.len().div_ceil(cols);
+        let width = (row_width(cols) + if rows == 1 { 2. * SEPARATOR } else { 0. }) * s;
+        let height = (2. * PADDING + rows as f32 * CELL) * s;
+        let stacked = available < 400.;
+        let pw = if stacked { 252. } else { 400. } * s;
+        let ph = if stacked { 88. } else { 48. } * s;
+        let total = height + 8. * s + ph;
+        let below = selection.bottom + 12. * s;
+        let above = selection.top - 12. * s - total;
+        let y = if below + total <= self.area.bottom - 6. * s {
+            below
+        } else if above >= self.area.top + 6. * s {
+            above
+        } else {
+            self.area.bottom - total - 14. * s
+        };
+        let group = self.place(selection.right - width.max(pw), y, width.max(pw), total);
+        let main = rect(group.right - width, group.top, width, height);
+        let properties = rect(group.right - pw, main.bottom + 8. * s, pw, ph);
+        let mut buttons = Vec::with_capacity(icons.len());
+        let mut separators = Vec::new();
+        let mut gap = 0.;
         for (i, icon) in icons.into_iter().enumerate() {
-            if i == 12 || i == 15 {
-                rt.FillRectangle(
-                    &rect(left + 3., y + 12., 1., 22.),
-                    &brush(rt, [50, 60, 90, 70])?,
-                );
-                left += 8.
+            let mut left = main.left + (PADDING + CELL * (i % cols) as f32) * s + gap;
+            if rows == 1 && (i == 12 || i == 15) {
+                separators.push(rect(left + 3.5 * s, main.top + 14. * s, s, 26. * s));
+                gap += SEPARATOR * s;
+                left += 8. * s;
             }
-            let r = rect(left, y + 4., cell, 38.);
-            let on = icon == active || icon == CheckCopy;
-            if on {
-                g2::fill_g2_round_rect(rt, box_rect(r), 12., color(BLUE))?
-            }
-            let key = match icon {
-                ScrollCapture => "L",
-                OcrText => "O",
-                Pin => "T",
-                _ => "",
-            };
-            let cx = left + cell / 2.;
-            draw_mochi_icon(
-                rt,
+            buttons.push((
                 icon,
-                cx,
-                y + if key.is_empty() { 23. } else { 18. },
-                cell * 0.59,
-                if on { &light } else { &dark },
-                1.7,
-            );
-            if !key.is_empty() {
-                label(rt, dw, rect(left, y + 28., cell, 14.), key, 10., DARK)?
-            }
-            buttons.push((icon, r));
-            left += cell;
+                rect(
+                    left,
+                    main.top + (PADDING + CELL * (i / cols) as f32) * s,
+                    CELL * s,
+                    CELL * s,
+                ),
+            ));
         }
-        let scale = (width / 312.).min(1.);
-        let px = x + width - 312. * scale;
-        let py = y + 52.;
-        glass(rt, rect(px, py, 312. * scale, 42.))?;
-        let mut swatches = Vec::new();
-        for (i, c) in [
+        let swatches = [
             [246, 67, 81, 255],
             [255, 143, 38, 255],
             [255, 211, 45, 255],
@@ -577,41 +651,203 @@ pub fn build_and_draw_toolbars(
         ]
         .into_iter()
         .enumerate()
-        {
-            let cx = px + (20. + 26. * i as f32) * scale;
-            let center = P { x: cx, y: py + 21. };
-            rt.FillEllipse(&circle(center, 9. * scale), &brush(rt, c)?);
-            if chosen == c {
-                rt.DrawEllipse(&circle(center, 11. * scale), &dark, 1.5, None)
-            }
-            swatches.push((c, rect(cx - 12. * scale, py + 8., 24. * scale, 26.)))
-        }
-        let slider = rect(px + 200. * scale, py + 8., 94. * scale, 26.);
-        let knob = slider.left + value.clamp(0., 1.) * 94. * scale;
-        let blue = brush(rt, BLUE)?;
-        rt.FillRectangle(
-            &rect(slider.left, py + 19., 94. * scale, 4.),
-            &brush(rt, [80, 100, 130, 70])?,
+        .map(|(i, c)| {
+            (
+                c,
+                rect(
+                    properties.left + (14. + 32. * i as f32) * s,
+                    properties.top + 6. * s,
+                    32. * s,
+                    36. * s,
+                ),
+            )
+        })
+        .collect();
+        let slider = rect(
+            properties.left + if stacked { 14. } else { 252. } * s,
+            properties.bottom - 42. * s,
+            if stacked { 224. } else { 136. } * s,
+            36. * s,
         );
-        rt.FillRectangle(&rect(slider.left, py + 19., knob - slider.left, 4.), &blue);
-        let thumb = circle(
-            P {
-                x: knob,
-                y: py + 21.,
-            },
-            7.,
+        let track = rect(
+            slider.left + 10. * s,
+            center(slider).y - 2. * s,
+            slider.right - slider.left - 20. * s,
+            4. * s,
         );
-        rt.FillEllipse(&thumb, &light);
-        rt.DrawEllipse(&thumb, &blue, 2., None);
-        Ok(ToolbarHits {
+        Toolbars {
+            main,
+            properties,
             buttons,
             swatches,
             slider,
-        })
+            track,
+            separators,
+        }
+    }
+}
+
+fn glass(rt: &Rt, r: R, s: f32) -> Result<()> {
+    let bounds = box_rect(r);
+    let mut shadow = bounds;
+    shadow.top += 2. * s;
+    shadow.bottom += 3. * s;
+    g2::fill_g2_round_rect(rt, shadow, 17. * s, color([10, 22, 48, 42]))?;
+    g2::fill_g2_round_rect(rt, bounds, 17. * s, color([229, 239, 255, 238]))?;
+    g2::fill_g2_round_rect(
+        rt,
+        box_rect(rect(
+            r.left + 2. * s,
+            r.top + 2. * s,
+            r.right - r.left - 4. * s,
+            (r.bottom - r.top) * 0.46,
+        )),
+        15. * s,
+        color([255, 255, 255, 78]),
+    )?;
+    g2::stroke_g2_round_rect(rt, bounds, 17. * s, 1.2 * s, color([255, 255, 255, 230]))
+}
+
+fn tooltip(icon: MochiIcon) -> &'static str {
+    use MochiIcon::*;
+    match icon {
+        CursorMove => "移动选区",
+        Pen => "画笔",
+        Highlighter => "荧光笔",
+        Line => "直线",
+        Arrow => "箭头",
+        Rect => "矩形",
+        Ellipse => "椭圆",
+        StepNumber => "序号",
+        TextAa => "文字",
+        Mosaic => "马赛克",
+        Blur => "模糊",
+        Eraser => "橡皮擦",
+        Undo => "撤销  Ctrl+Z",
+        Redo => "重做  Ctrl+Y",
+        Trash => "清空标注",
+        ScrollCapture => "滚动截图  L",
+        OcrText => "文字识别  O",
+        Pin => "贴图  T",
+        SaveDisk => "保存  Ctrl+S",
+        CloseCross => "取消  Esc",
+        CheckCopy => "复制  Enter",
+        CameraCrop => "截图",
+    }
+}
+
+impl Ui {
+    fn pill(self, rt: &Rt, dw: &IDWriteFactory, r: R, text: &str) -> Result<()> {
+        g2::fill_g2_round_rect(rt, box_rect(r), 16. * self.scale, color([22, 30, 46, 238]))?;
+        label(rt, dw, r, text, 14. * self.scale, WHITE)
+    }
+
+    pub fn dimensions(
+        self,
+        rt: &Rt,
+        dw: &IDWriteFactory,
+        selection: R,
+        origin: (i32, i32),
+        bars: Option<&Toolbars>,
+    ) -> Result<()> {
+        let s = self.scale;
+        let text = format!(
+            "{} × {}    ({}, {})",
+            (selection.right - selection.left) as i32,
+            (selection.bottom - selection.top) as i32,
+            selection.left as i32 + origin.0,
+            selection.top as i32 + origin.1
+        );
+        let width = (text.len() as f32 * 8. + 24.) * s;
+        let mut r = self.place(selection.left, selection.top - 44. * s, width, 32. * s);
+        if r.bottom > selection.top - 8. * s
+            || bars.is_some_and(|b| r.top < b.properties.bottom && r.bottom > b.main.top)
+        {
+            r = self.place(selection.left, selection.top + 12. * s, width, 32. * s);
+        }
+        self.pill(rt, dw, r, &text)
+    }
+
+    pub fn draw_toolbars(
+        self,
+        rt: &Rt,
+        dw: &IDWriteFactory,
+        b: &Toolbars,
+        active: MochiIcon,
+        chosen: Color,
+        value: f32,
+        hover: Option<Hit>,
+    ) -> Result<()> {
+        let s = self.scale;
+        glass(rt, b.main, s)?;
+        glass(rt, b.properties, s)?;
+        let dark = brush(rt, DARK)?;
+        let light = brush(rt, WHITE)?;
+        let blue = brush(rt, BLUE)?;
+        unsafe {
+            for r in &b.separators {
+                rt.FillRectangle(r, &brush(rt, [50, 60, 90, 70])?)
+            }
+            for &(icon, r) in &b.buttons {
+                let on = icon == active || icon == MochiIcon::CheckCopy;
+                let hot = hover == Some(Hit::Tool(icon));
+                if on || hot {
+                    g2::fill_g2_round_rect(
+                        rt,
+                        box_rect(r),
+                        12. * s,
+                        color(if on { BLUE } else { [191, 216, 255, 255] }),
+                    )?;
+                }
+                let p = center(r);
+                draw_mochi_icon(
+                    rt,
+                    icon,
+                    p.x,
+                    p.y,
+                    22. * s,
+                    if on { &light } else { &dark },
+                    1.9 * s,
+                );
+                if hot {
+                    let y = if b.main.top - self.area.top >= 46. * s {
+                        b.main.top - 40. * s
+                    } else {
+                        b.properties.bottom + 8. * s
+                    };
+                    let tip = self.place(p.x - 66. * s, y, 132. * s, 32. * s);
+                    self.pill(rt, dw, tip, tooltip(icon))?;
+                }
+            }
+            for &(c, r) in &b.swatches {
+                let p = center(r);
+                rt.FillEllipse(&circle(p, 11. * s), &brush(rt, c)?);
+                if chosen == c || hover == Some(Hit::Swatch(c)) {
+                    rt.DrawEllipse(
+                        &circle(p, 14. * s),
+                        if chosen == c { &dark } else { &blue },
+                        2. * s,
+                        None,
+                    )
+                }
+            }
+            let t = b.track;
+            let x = t.left + value.clamp(0., 1.) * (t.right - t.left);
+            rt.FillRectangle(&t, &brush(rt, [80, 100, 130, 90])?);
+            rt.FillRectangle(&R { right: x, ..t }, &blue);
+            let thumb = circle(
+                P { x, y: center(t).y },
+                if hover == Some(Hit::Slider) { 9. } else { 8. } * s,
+            );
+            rt.FillEllipse(&thumb, &light);
+            rt.DrawEllipse(&thumb, &blue, 2. * s, None);
+        }
+        Ok(())
     }
 }
 
 pub fn draw_magnifier_loupe(
+    ui: Ui,
     rt: &Rt,
     dw: &IDWriteFactory,
     img: &CapturedImage,
@@ -623,17 +859,31 @@ pub fn draw_magnifier_loupe(
         if !img.valid() {
             return Ok(());
         }
-        let v = rt.GetSize();
-        let place = |p: f32, len: f32, limit: f32| {
-            if p + len + 18. <= limit {
-                p + 18.
+        let s = ui.scale;
+        let place = |coord: i32, len: f32, end: f32| {
+            let p = coord as f32;
+            if p + (len + 26.) * s <= end {
+                p + 20. * s
             } else {
-                (p - len - 18.).max(0.)
+                p - (len + 20.) * s
             }
         };
-        let x = place(cursor.0 as f32, 154., v.width);
-        let y = place(cursor.1 as f32, 202., v.height);
-        glass(rt, rect(x, y, 154., 202.))?;
+        let panel = ui.place(
+            place(cursor.0, 178., ui.area.right),
+            place(cursor.1, 228., ui.area.bottom),
+            178. * s,
+            228. * s,
+        );
+        let (x, y) = (panel.left, panel.top);
+        glass(rt, panel, s)?;
+        let cell_at = |i: i32, j: i32| {
+            rect(
+                x + (82. + 14. * i as f32) * s,
+                y + (82. + 14. * j as f32) * s,
+                14. * s,
+                14. * s,
+            )
+        };
         let sample = |i: i32, j: i32| {
             let u = cursor.0.saturating_add(i).clamp(0, img.width as i32 - 1) as u32;
             let v = cursor.1.saturating_add(j).clamp(0, img.height as i32 - 1) as u32;
@@ -644,15 +894,15 @@ pub fn draw_magnifier_loupe(
         let pixel = rt.CreateSolidColorBrush(&color(WHITE), None)?;
         for j in -5..=5 {
             for i in -5..=5 {
-                let cell = rect(x + 71. + 12. * i as f32, y + 71. + 12. * j as f32, 12., 12.);
+                let cell = cell_at(i, j);
                 pixel.SetColor(&color(sample(i, j)));
                 rt.FillRectangle(&cell, &pixel);
-                rt.DrawRectangle(&cell, &grid, 1., None)
+                rt.DrawRectangle(&cell, &grid, s, None)
             }
         }
-        let center = rect(x + 71., y + 71., 12., 12.);
-        rt.DrawRectangle(&center, &brush(rt, DARK)?, 4., None);
-        rt.DrawRectangle(&center, &brush(rt, WHITE)?, 2., None);
+        let center = cell_at(0, 0);
+        rt.DrawRectangle(&center, &brush(rt, DARK)?, 4. * s, None);
+        rt.DrawRectangle(&center, &brush(rt, WHITE)?, 2. * s, None);
         let [r, g, b, _] = sample(0, 0);
         let code = if hex {
             format!("#{r:02X}{g:02X}{b:02X}")
@@ -662,75 +912,218 @@ pub fn draw_magnifier_loupe(
         label(
             rt,
             dw,
-            rect(x, y + 146., 154., 24.),
+            rect(x, y + 170. * s, 178. * s, 24. * s),
             &format!("{} × {}", size.0, size.1),
-            14.,
+            14. * s,
             DARK,
         )?;
-        label(rt, dw, rect(x, y + 170., 154., 24.), &code, 14., DARK)
+        label(
+            rt,
+            dw,
+            rect(x, y + 194. * s, 178. * s, 26. * s),
+            &code,
+            14. * s,
+            DARK,
+        )
     }
 }
-fn button(rt: &Rt, dw: &IDWriteFactory, r: R, s: &str) -> Result<R> {
-    g2::fill_g2_round_rect(rt, box_rect(r), 10., color(BLUE))?;
-    label(rt, dw, r, s, 14., WHITE)?;
-    Ok(r)
+
+fn button(rt: &Rt, dw: &IDWriteFactory, r: R, text: &str, s: f32, hover: bool) -> Result<()> {
+    let fill = if hover { [22, 80, 202, 255] } else { BLUE };
+    g2::fill_g2_round_rect(rt, box_rect(r), 12. * s, color(fill))?;
+    label(rt, dw, r, text, 14. * s, WHITE)
 }
-/// Returns close and copy hit areas, in that order.
-pub fn draw_ocr_overlay(rt: &Rt, dw: &IDWriteFactory, r: R, text: &str) -> Result<(R, R)> {
-    glass(rt, r)?;
-    let body = rect(
-        r.left + 14.,
-        r.top + 12.,
-        r.right - r.left - 28.,
-        r.bottom - r.top - 64.,
-    );
+
+pub fn draw_ocr_overlay(
+    ui: Ui,
+    rt: &Rt,
+    dw: &IDWriteFactory,
+    text: &str,
+    cursor: (i32, i32),
+) -> Result<()> {
+    let panel = ui.ocr();
+    let r = panel.bounds;
+    let s = ui.scale;
+    glass(rt, r, s)?;
+    let body = R {
+        left: r.left + 18. * s,
+        top: r.top + 16. * s,
+        right: r.right - 18. * s,
+        bottom: panel.primary.top - 12. * s,
+    };
     unsafe {
         rt.DrawText(
             &text.encode_utf16().collect::<Vec<_>>(),
-            &format(dw, 16.)?,
+            &format(dw, 16. * s)?,
             &body,
             &brush(rt, DARK)?,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             DWRITE_MEASURING_MODE_NATURAL,
         )
     }
-    Ok((
-        button(
-            rt,
-            dw,
-            rect(r.right - 152., r.bottom - 42., 64., 32.),
-            "关闭",
-        )?,
-        button(
-            rt,
-            dw,
-            rect(r.right - 76., r.bottom - 42., 64., 32.),
-            "复制",
-        )?,
-    ))
+    button(
+        rt,
+        dw,
+        panel.close,
+        "关闭",
+        s,
+        crate::overlay::inside(panel.close, cursor),
+    )?;
+    button(
+        rt,
+        dw,
+        panel.primary,
+        "复制",
+        s,
+        crate::overlay::inside(panel.primary, cursor),
+    )
 }
+
 pub fn draw_scroll_status_bar(
+    ui: Ui,
     rt: &Rt,
     dw: &IDWriteFactory,
-    x: f32,
-    y: f32,
     frames: usize,
     height: u32,
-) -> Result<R> {
-    glass(rt, rect(x, y, 300., 48.))?;
+    cursor: (i32, i32),
+) -> Result<()> {
+    let panel = ui.scroll();
+    let s = ui.scale;
+    glass(rt, panel.bounds, s)?;
     label(
         rt,
         dw,
-        rect(x, y, 220., 48.),
+        R {
+            right: panel.primary.left,
+            ..panel.bounds
+        },
         &format!("{frames} 帧   ·   {height} px"),
-        15.,
+        15. * s,
         DARK,
     )?;
-    button(rt, dw, rect(x + 222., y + 8., 68., 32.), "完成")
+    button(
+        rt,
+        dw,
+        panel.primary,
+        "完成",
+        s,
+        crate::overlay::inside(panel.primary, cursor),
+    )
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn contains(outer: R, inner: R) {
+        assert!(
+            inner.left >= outer.left
+                && inner.right <= outer.right
+                && inner.top >= outer.top
+                && inner.bottom <= outer.bottom,
+            "{inner:?} outside {outer:?}"
+        );
+    }
+
+    fn check_hits(b: &Toolbars) {
+        let check = |r: R, hit: Hit| {
+            let (x0, x1) = (r.left.ceil() as i32, r.right.ceil() as i32);
+            let (y0, y1) = (r.top.ceil() as i32, r.bottom.ceil() as i32);
+            for x in [x0 - 1, x0, (x0 + x1) / 2, x1 - 1, x1] {
+                for y in [y0 - 1, y0, (y0 + y1) / 2, y1 - 1, y1] {
+                    assert_eq!(
+                        b.hit((x, y)) == Some(hit),
+                        (x0..x1).contains(&x) && (y0..y1).contains(&y),
+                        "{hit:?} ({x},{y}) in {r:?}"
+                    );
+                }
+            }
+        };
+        assert_eq!(b.buttons.len(), 21);
+        assert_eq!(b.swatches.len(), 7);
+        for &(icon, r) in &b.buttons {
+            contains(b.main, r);
+            check(r, Hit::Tool(icon));
+        }
+        for &(c, r) in &b.swatches {
+            contains(b.properties, r);
+            check(r, Hit::Swatch(c));
+        }
+        contains(b.properties, b.slider);
+        check(b.slider, Hit::Slider);
+        assert_eq!(b.value_at(b.track.left), 0.);
+        assert_eq!(b.value_at(center(b.track).x), 0.5);
+        assert_eq!(b.value_at(b.track.right), 1.);
+    }
+
+    #[test]
+    fn toolbar_geometry_and_hits_scale_together() {
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            let ui = Ui {
+                area: rect(123., 45., 2560., 1440.),
+                scale,
+            };
+            let selection = rect(700., 200., 1300., 480.);
+            let b = ui.toolbars(selection);
+            let size = |r: R| ((r.right - r.left) / scale, (r.bottom - r.top) / scale);
+            assert_eq!(size(b.main), (910., 54.));
+            assert_eq!(size(b.properties), (400., 48.));
+            assert_eq!(size(b.buttons[0].1), (42., 42.));
+            assert_eq!(size(b.swatches[0].1), (32., 36.));
+            assert_eq!(size(b.slider), (136., 36.));
+            assert_eq!(b.main.top - selection.bottom, 12. * scale);
+            assert_eq!(b.properties.top - b.main.bottom, 8. * scale);
+            check_hits(&b);
+        }
+    }
+
+    #[test]
+    fn smallest_work_area_fits_wrapped_controls() {
+        for area in [rect(60., 20., 768., 1024.), rect(0., 0., 640., 480.)] {
+            let ui = Ui::new(area, 3.);
+            let b = ui.toolbars(area);
+            contains(area, b.main);
+            contains(area, b.properties);
+            contains(b.properties, b.slider);
+            for (_, r) in b.buttons {
+                contains(b.main, r);
+            }
+            for (_, r) in b.swatches {
+                contains(b.properties, r);
+            }
+        }
+    }
+
+    #[test]
+    fn panels_stay_on_selected_monitor() {
+        for scale in [1., 1.25, 1.5, 1.75, 2., 3.] {
+            for width in [1080., 1920., 3840.] {
+                let area = rect(1543., 117., width, 1440.);
+                let ui = Ui::new(area, scale);
+                for selection in [
+                    area,
+                    rect(area.left - 100., area.top, 110., 100.),
+                    rect(area.right - 80., area.top, 200., 120.),
+                    rect(area.left, area.bottom - 48., 50., 48.),
+                    rect(area.right - 50., area.bottom - 48., 50., 48.),
+                ] {
+                    let b = ui.toolbars(selection);
+                    contains(area, b.main);
+                    contains(area, b.properties);
+                    assert!(b.main.bottom < b.properties.top);
+                    if selection.top == area.bottom - 48. {
+                        assert!(b.properties.bottom < selection.top);
+                    }
+                    check_hits(&b);
+                }
+                for panel in [ui.ocr(), ui.scroll()] {
+                    contains(area, panel.bounds);
+                    contains(panel.bounds, panel.primary);
+                }
+                contains(ui.ocr().bounds, ui.ocr().close);
+            }
+        }
+    }
+
     #[test]
     fn crop_annotations() {
         let engine = LiquidGlassEngine::new().unwrap();

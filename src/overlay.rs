@@ -108,9 +108,9 @@ struct Session {
     redo: Vec<Vec<AnnotationItem>>,
     typing: bool,
     high: u16,
-    hits: Option<draw::ToolbarHits>,
+    bars: Option<draw::Toolbars>,
     ocr: Option<String>,
-    buttons: (R, R),
+    scroll_region: Option<R>,
     scroll: ScrollStitcher,
     frames: usize,
     image: Option<Image>,
@@ -180,16 +180,26 @@ fn rect((a, b, c, d): Bounds) -> R {
         bottom: d as _,
     }
 }
-fn inside(r: R, (x, y): P) -> bool {
+pub(crate) fn inside(r: R, (x, y): P) -> bool {
     let (x, y) = (x as f32, y as f32);
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
-fn handles((a, b, c, d): Bounds) -> impl Iterator<Item = (i32, i32, R)> {
+fn handles((a, b, c, d): Bounds, scale: f32) -> impl Iterator<Item = (i32, i32, R)> {
     [-1, 0, 1].into_iter().flat_map(move |i| {
         [-1, 0, 1].into_iter().filter_map(move |j| {
             let x = [a, (a + c) / 2, c][(i + 1) as usize];
             let y = [b, (b + d) / 2, d][(j + 1) as usize];
-            (i != 0 || j != 0).then_some((i, j, rect((x - 4, y - 4, x + 5, y + 5))))
+            let half = 7. * scale;
+            (i != 0 || j != 0).then_some((
+                i,
+                j,
+                R {
+                    left: x as f32 - half,
+                    top: y as f32 - half,
+                    right: x as f32 + half,
+                    bottom: y as f32 + half,
+                },
+            ))
         })
     })
 }
@@ -285,8 +295,8 @@ impl Session {
             *self = Self::default();
             if let Some(mut e) = engine {
                 e.suspend_gpu();
-                e.notify_window_closed()
             }
+            crate::config::trim_process_memory();
         }
     }
     fn snap(&mut self) {
@@ -311,7 +321,62 @@ impl Session {
         )?;
         Some(Image::new(w as _, h as _, data))
     }
+    fn ui(&self) -> draw::Ui {
+        let (x, y) = self.origin;
+        let (a, b, c, d) = self.r;
+        // Before a drag, the snapped window is only a preview and may span monitors.
+        let monitor = unsafe {
+            if self.selecting && self.drag != Drag::Select && self.ocr.is_none() && self.frames == 0
+            {
+                MonitorFromPoint(
+                    POINT {
+                        x: x + self.pos.0,
+                        y: y + self.pos.1,
+                    },
+                    MONITOR_DEFAULTTONEAREST,
+                )
+            } else {
+                MonitorFromRect(
+                    &RECT {
+                        left: x + a,
+                        top: y + b,
+                        right: x + c,
+                        bottom: y + d,
+                    },
+                    MONITOR_DEFAULTTONEAREST,
+                )
+            }
+        };
+        let area = crate::dpi::work_area(monitor)
+            .map_or(rect((0, 0, self.size.0, self.size.1)), |r| {
+                rect((r.left - x, r.top - y, r.right - x, r.bottom - y))
+            });
+        draw::Ui::new(area, crate::dpi::scale(monitor))
+    }
+
+    unsafe fn update_scroll_region(&mut self, ui: draw::Ui) {
+        let r = ui.scroll().bounds;
+        if self.scroll_region == Some(r) {
+            return;
+        }
+        let region = CreateRectRgn(
+            r.left.floor() as i32,
+            r.top.floor() as i32,
+            r.right.ceil() as i32,
+            r.bottom.ceil() as i32,
+        );
+        if SetWindowRgn(self.hwnd, region, true) != 0 {
+            self.scroll_region = Some(r);
+        } else {
+            let _ = DeleteObject(region);
+        }
+    }
+
     unsafe fn paint(&mut self) -> Result<()> {
+        let ui = self.ui();
+        if self.frames > 0 {
+            self.update_scroll_region(ui);
+        }
         let preview = if !self.items.is_empty() && self.frames == 0 {
             self.export()
         } else {
@@ -319,6 +384,7 @@ impl Session {
         };
         let e = self.engine.as_mut().unwrap();
         let rt: ID2D1RenderTarget = e.begin_frame()?.cast()?;
+        rt.SetDpi(96., 96.);
         let result = (|| -> Result<()> {
             let img = self.image.as_ref().unwrap();
             if self.base.is_none() {
@@ -357,43 +423,38 @@ impl Session {
                 b: 1.,
                 a: 1.,
             });
-            rt.DrawRectangle(&r, &brush, 2., None);
+            rt.DrawRectangle(&r, &brush, 2. * ui.scale, None);
             let dw = &e.write;
             if self.frames > 0 {
-                self.buttons.0 = draw::draw_scroll_status_bar(
+                draw::draw_scroll_status_bar(
+                    ui,
                     &rt,
                     dw,
-                    ((w - 300) / 2) as _,
-                    4.,
                     self.frames,
                     self.scroll.image.as_ref().unwrap().height,
+                    self.pos,
                 )?
             } else if let Some(t) = &self.ocr {
-                self.buttons = draw::draw_ocr_overlay(
-                    &rt,
-                    dw,
-                    rect((
-                        (w / 2 - 300).max(0),
-                        (h / 2 - 180).max(0),
-                        (w / 2 + 300).min(w),
-                        (h / 2 + 180).min(h),
-                    )),
-                    t,
-                )?
+                draw::draw_ocr_overlay(ui, &rt, dw, t, self.pos)?
             } else if self.selecting {
-                draw::draw_magnifier_loupe(&rt, dw, img, self.pos, (c - a, d - b), !self.rgb)?
+                ui.dimensions(&rt, dw, r, self.origin, None)?;
+                draw::draw_magnifier_loupe(ui, &rt, dw, img, self.pos, (c - a, d - b), !self.rgb)?
             } else {
-                for (_, _, box_) in handles(self.r) {
+                let bars = ui.toolbars(r);
+                ui.dimensions(&rt, dw, r, self.origin, Some(&bars))?;
+                for (_, _, box_) in handles(self.r, ui.scale) {
                     rt.FillRectangle(&box_, &brush)
                 }
-                self.hits = Some(draw::build_and_draw_toolbars(
+                ui.draw_toolbars(
                     &rt,
                     dw,
-                    r,
+                    &bars,
                     TOOLS[self.tool as usize].0,
                     self.color,
                     self.value,
-                )?);
+                    bars.hit(self.pos),
+                )?;
+                self.bars = Some(bars);
             }
             Ok(())
         })();
@@ -420,23 +481,25 @@ impl Session {
             )
         }
     }
-    unsafe fn down(&mut self) {
+    unsafe fn down(&mut self, double_click: bool) {
         let p = self.pos;
         self.start = p;
         self.initial = self.r;
         self.typing = false;
         self.high = 0;
+        let ui = self.ui();
         if let Some(t) = &self.ocr {
-            if inside(self.buttons.1, p) {
+            let panel = ui.ocr();
+            if inside(panel.primary, p) {
                 let _ = clipboard(self.hwnd, Some(t));
             }
-            if inside(self.buttons.0, p) {
+            if inside(panel.close, p) {
                 self.ocr = None
             }
             return;
         }
         if self.frames > 0 {
-            if inside(self.buttons.0, p) {
+            if inside(ui.scroll().primary, p) {
                 self.action(I::CheckCopy)
             }
             return;
@@ -445,26 +508,30 @@ impl Session {
             self.drag = Drag::Select;
             return;
         }
-        if let Some(h) = &self.hits {
-            if let Some(&(icon, _)) = h.buttons.iter().find(|(_, r)| inside(*r, p)) {
-                self.action(icon);
-                return;
+        // Recompute here too: input can arrive before the first WM_PAINT.
+        let bars = ui.toolbars(rect(self.r));
+        if let Some(hit) = bars.hit(p) {
+            match hit {
+                draw::Hit::Tool(icon) => self.action(icon),
+                draw::Hit::Swatch(c) => self.color = c,
+                draw::Hit::Slider => {
+                    self.bars = Some(bars);
+                    self.drag = Drag::Slider;
+                    self.motion();
+                }
+                draw::Hit::Panel => {}
             }
-            if let Some(&(c, _)) = h.swatches.iter().find(|(_, r)| inside(*r, p)) {
-                self.color = c;
-                return;
-            }
-            if inside(h.slider, p) {
-                self.drag = Drag::Slider;
-                self.motion();
-                return;
-            }
+            return;
         }
-        if let Some((i, j, _)) = handles(self.r).find(|v| inside(v.2, p)) {
+        if let Some((i, j, _)) = handles(self.r, ui.scale).find(|v| inside(v.2, p)) {
             self.drag = Drag::Resize(i, j);
             return;
         }
         if !inside(rect(self.r), p) {
+            return;
+        }
+        if double_click {
+            self.action(I::CheckCopy);
             return;
         }
         let tool = self.tool;
@@ -541,9 +608,8 @@ impl Session {
             }
             Drag::Resize(i, j) => self.resize(i, j, x - a, y - b),
             Drag::Slider => {
-                if let Some(h) = &self.hits {
-                    self.value =
-                        ((p.0 - h.slider.left) / (h.slider.right - h.slider.left)).clamp(0., 1.);
+                if let Some(bars) = &self.bars {
+                    self.value = bars.value_at(p.0);
                     match self.tool {
                         Mosaic => self.block = 2 + (self.value * 52.) as u32,
                         Blur => self.radius = 1 + (self.value * 26.) as u32,
@@ -622,9 +688,8 @@ impl Session {
                     return;
                 }
                 self.selecting = false;
-                let x = self.size.0 / 2;
                 let _ = SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE);
-                SetWindowRgn(self.hwnd, CreateRectRgn(x - 150, 4, x + 150, 52), true);
+                self.update_scroll_region(self.ui());
                 SetTimer(self.hwnd, 1, 350, None);
             }
             I::CheckCopy | I::SaveDisk | I::Pin | I::OcrText => {
@@ -834,6 +899,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     let Ok(mut s) = (*ptr).try_borrow_mut() else {
         return default();
     };
+    let previous = s.pos;
     if matches!(
         msg,
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
@@ -857,22 +923,31 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         }
         WM_MOUSEMOVE => {
             if s.drag == Drag::None && !s.selecting {
-                return LRESULT(0);
+                let changed = if s.ocr.is_some() || s.frames > 0 {
+                    let ui = s.ui();
+                    let panel = if s.ocr.is_some() {
+                        ui.ocr()
+                    } else {
+                        ui.scroll()
+                    };
+                    [panel.primary, panel.close]
+                        .into_iter()
+                        .any(|r| inside(r, previous) != inside(r, s.pos))
+                } else {
+                    s.bars
+                        .as_ref()
+                        .is_some_and(|b| b.hit(previous) != b.hit(s.pos))
+                };
+                if !changed {
+                    return LRESULT(0);
+                }
             }
             s.motion()
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            if msg == WM_LBUTTONDBLCLK
-                && s.ocr.is_none()
-                && s.frames == 0
-                && inside(rect(s.r), s.pos)
-            {
-                s.action(I::CheckCopy)
-            } else {
-                s.down();
-                if s.drag != Drag::None {
-                    SetCapture(hwnd);
-                }
+            s.down(msg == WM_LBUTTONDBLCLK);
+            if s.drag != Drag::None {
+                SetCapture(hwnd);
             }
         }
         WM_LBUTTONUP => {
@@ -890,7 +965,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             if s.ocr.take().is_none() {
                 if !s.selecting && s.items.is_empty() && s.frames == 0 {
                     s.selecting = true;
-                    s.hits = None;
+                    s.bars = None;
                     s.redo.clear();
                     s.snap()
                 } else {
@@ -898,6 +973,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 }
             }
         }
+        WM_DPICHANGED | WM_SETTINGCHANGE => {}
         WM_TIMER if s.frames > 0 => s.tick(),
         WM_KEYDOWN => s.key(w.0, l.0 & (1 << 30) != 0),
         WM_CHAR if s.typing => {
@@ -924,6 +1000,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
 mod tests {
     use super::*;
     #[test]
+    fn handle_centers_stay_in_image_pixels() {
+        for s in [1., 1.25, 1.5, 1.75, 2., 3.] {
+            let handles = handles((100, 100, 500, 300), s).collect::<Vec<_>>();
+            assert_eq!(handles.len(), 8);
+            for (i, j, r) in handles {
+                let (x, y) = (300 + 200 * i, 200 + 100 * j);
+                assert_eq!(r.right - r.left, 14. * s);
+                assert_eq!(r.bottom - r.top, 14. * s);
+                assert_eq!(r.left + r.right, 2. * x as f32);
+                assert_eq!(r.top + r.bottom, 2. * y as f32);
+                assert!(inside(r, (x, y)));
+            }
+        }
+    }
+    #[test]
     fn export_dimensions_nonempty() {
         assert!(CaptureOverlay::default().self_test_render_pipeline())
     }
@@ -937,8 +1028,28 @@ mod tests {
             send(WM_LBUTTONDOWN, 10, 10);
             send(WM_LBUTTONUP, 109, 89);
             assert_eq!(o.state.borrow().r, (10, 10, 110, 90));
-            o.state.borrow_mut().action(I::Pen);
-            send(WM_LBUTTONDOWN, 20, 20);
+            {
+                let mut state = o.state.borrow_mut();
+                state.paint().unwrap();
+                let ui = state.ui();
+                let bars = state.bars.as_ref().unwrap();
+                let pen = (
+                    (bars.main.left + 69. * ui.scale) as i32,
+                    (bars.main.top + 27. * ui.scale) as i32,
+                );
+                assert_eq!(bars.hit(pen), Some(draw::Hit::Tool(I::Pen)));
+                state.pos = pen;
+                state.paint().unwrap();
+                state.down(false);
+                assert_eq!(state.tool, Pen);
+                state.ocr = Some("测试 OCR".into());
+                state.paint().unwrap();
+                let close = ui.ocr().close;
+                state.pos = (close.left.ceil() as i32, close.top.ceil() as i32);
+                state.down(false);
+                assert!(state.ocr.is_none());
+            }
+            send(WM_LBUTTONDOWN, 40, 40);
             send(WM_LBUTTONUP, 60, 60);
             assert_eq!(o.state.borrow().items.len(), 1);
             assert!(o.self_test_render_pipeline());

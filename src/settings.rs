@@ -1,17 +1,46 @@
+const PAGE_WIDTH: f32 = 476.;
+const PAGE_HEIGHT: f32 = 808.;
+
+fn window_bounds(area: RECT, dpi: f32, suggested: Option<RECT>) -> RECT {
+    let width = ((PAGE_WIDTH * dpi).round() as i32).min(area.right - area.left);
+    let height = ((PAGE_HEIGHT * dpi).round() as i32)
+        .min((area.bottom - area.top - (32. * dpi).round() as i32).max(1));
+    let left = suggested
+        .map_or((area.left + area.right - width) / 2, |r| r.left)
+        .clamp(area.left, (area.right - width).max(area.left));
+    let top = suggested
+        .map_or((area.top + area.bottom - height) / 2, |r| r.top)
+        .clamp(area.top, area.bottom - height);
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+// On very narrow portrait displays, keep the entire card and title bar reachable.
+// Rendering and pointer conversion must use the same fitted scale.
+unsafe fn page_scale(h: HWND) -> f32 {
+    let dpi = GetDpiForWindow(h) as f32 / 96.;
+    let mut client = RECT::default();
+    if GetClientRect(h, &mut client).is_ok() && client.right > 0 {
+        dpi.min(client.right as f32 / PAGE_WIDTH)
+    } else {
+        dpi
+    }
+}
+
 pub struct SettingsCallbacks {
     pub on_rebind_hotkeys:
         Option<Box<dyn Fn(crate::config::HotkeyBinding, crate::config::HotkeyBinding) -> bool>>,
     pub on_trigger_capture: Option<Box<dyn Fn()>>,
-    pub on_quit_app: Option<Box<dyn Fn()>>,
 }
 impl SettingsWindow {
     pub fn render_preview_png(path: &std::path::Path, dark: bool) -> windows::core::Result<()> {
         use std::os::windows::ffi::OsStrExt;
         use windows::Win32::{
-            Graphics::{
-                Direct2D::*,
-                Imaging::*,
-            },
+            Graphics::{Direct2D::*, Imaging::*},
             System::Com::*,
         };
         unsafe {
@@ -204,7 +233,7 @@ impl Page {
     ) -> Result<()> {
         let s = lerp_scheme(self.from, self.to, self.t);
         let h = d.GetSize().height;
-        self.max = (808. - h).max(0.);
+        self.max = (PAGE_HEIGHT - h).max(0.);
         self.scroll = self.scroll.min(self.max);
         let offset = self.bounce.value - self.scroll;
         self.zones.clear();
@@ -486,7 +515,7 @@ impl Page {
                 text(
                     title,
                     rect(32., row.top, 203., row.bottom),
-                    15.,
+                    16.,
                     false,
                     false,
                     s.on_surface,
@@ -495,7 +524,7 @@ impl Page {
                 text(
                     title,
                     rect(32., row.top + 10., limit, row.top + 31.),
-                    15.,
+                    16.,
                     false,
                     false,
                     s.on_surface,
@@ -503,7 +532,7 @@ impl Page {
                 text(
                     sub,
                     rect(32., row.top + 31., limit, row.top + 50.),
-                    12.5,
+                    13.,
                     false,
                     false,
                     s.on_surface_variant,
@@ -525,7 +554,7 @@ impl Page {
             )?
         }
         brush.SetColor(&color(s.background));
-        d.FillRectangle(&bounds(rect(0., 0., 476., 52.)), &brush);
+        d.FillRectangle(&bounds(rect(0., 0., PAGE_WIDTH, 52.)), &brush);
         text(
             "设置",
             rect(80., 0., 396., 52.),
@@ -650,6 +679,11 @@ impl Page {
             self.pos[i] = MochiSpring::new(bound + rubber_band(raw - bound, 1., 0.22));
         }
     }
+    fn set_autostart_state(&mut self, enabled: bool) {
+        self.c.auto_start_on_boot = enabled;
+        self.pos[0] = MochiSpring::new(enabled as i32 as f32);
+        self.tail[0] = self.pos[0];
+    }
     fn finish(&mut self, hit: Hit, x: f32) -> Hit {
         let down = std::mem::replace(&mut self.down, Hit::None);
         let drag = self.drag.take();
@@ -667,9 +701,13 @@ impl Page {
                 let on = v != 0;
                 match i {
                     0 => {
-                        if set_autostart(on, true).is_ok() {
-                            self.c.auto_start_on_boot = on
+                        if let Err(err) = set_autostart(on) {
+                            self.set_autostart_state(self.c.auto_start_on_boot);
+                            self.timeout = 4.;
+                            self.notice = format!("开机自启更改失败：{err}");
+                            return Hit::None;
                         }
+                        self.c.auto_start_on_boot = on;
                     }
                     1 => self.c.auto_copy_on_capture = on,
                     2 => self.c.window_auto_snap = on,
@@ -704,7 +742,7 @@ impl Page {
 struct State {
     page: RefCell<Page>,
     hwnd: Cell<HWND>,
-    engine: Rc<RefCell<LiquidGlassEngine>>,
+    engine: RefCell<Option<LiquidGlassEngine>>,
     callbacks: SettingsCallbacks,
 }
 pub struct SettingsWindow {
@@ -712,22 +750,11 @@ pub struct SettingsWindow {
 }
 impl SettingsWindow {
     pub fn new(callbacks: SettingsCallbacks) -> Self {
-        Self::with_engine(
-            callbacks,
-            Rc::new(RefCell::new(
-                LiquidGlassEngine::new().expect("settings graphics"),
-            )),
-        )
-    }
-    pub fn with_engine(
-        callbacks: SettingsCallbacks,
-        engine: Rc<RefCell<LiquidGlassEngine>>,
-    ) -> Self {
         Self {
             state: Rc::new(State {
-                page: RefCell::new(Page::new(load_config(), None)),
+                page: RefCell::new(Page::new(AppConfig::default(), None)),
                 hwnd: Cell::default(),
-                engine,
+                engine: RefCell::new(None),
                 callbacks,
             }),
         }
@@ -743,9 +770,18 @@ impl SettingsWindow {
             }
         }
     }
+    pub fn update_autostart(&self, enabled: bool) {
+        if self.is_open() {
+            self.state.page.borrow_mut().set_autostart_state(enabled);
+            unsafe {
+                let _ = InvalidateRect(self.state.hwnd.get(), None, false);
+            }
+        }
+    }
     pub fn show_or_activate(&self) {
         unsafe {
             if self.is_open() {
+                self.update_autostart(load_config().auto_start_on_boot);
                 let h = self.state.hwnd.get();
                 let _ = ShowWindow(h, SW_RESTORE);
                 let _ = SetForegroundWindow(h);
@@ -764,29 +800,24 @@ impl SettingsWindow {
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 ..Default::default()
             });
-            let mut area = RECT {
+            let mut cursor = POINT::default();
+            let _ = GetCursorPos(&mut cursor);
+            let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            let area = crate::dpi::work_area(monitor).unwrap_or_else(|| RECT {
                 right: GetSystemMetrics(SM_CXSCREEN),
                 bottom: GetSystemMetrics(SM_CYSCREEN),
                 ..Default::default()
-            };
-            let _ = SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some((&raw mut area).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            );
-            let dpi = GetDpiForSystem() as f32 / 96.;
-            let width = (476. * dpi) as i32;
-            let height = ((808. * dpi) as i32).min(area.bottom - area.top - 36);
+            });
+            let r = window_bounds(area, crate::dpi::scale(monitor), None);
             if let Ok(h) = CreateWindowExW(
                 WS_EX_APPWINDOW,
                 name,
                 w!("MochiShot 设置"),
                 WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
-                (area.left + area.right - width) / 2,
-                (area.top + area.bottom - height) / 2,
-                width,
-                height,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
                 None,
                 None,
                 instance,
@@ -796,16 +827,12 @@ impl SettingsWindow {
                 self.state.hwnd.set(h);
                 SetTimer(h, 2, 8, None);
                 let _ = ShowWindow(h, SW_SHOW);
+                // The first ShowWindow can inherit SW_HIDE from the login launcher.
+                if !IsWindowVisible(h).as_bool() {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                }
                 let _ = SetForegroundWindow(h);
             }
-        }
-    }
-    pub fn close_and_release_memory(&self, engine: &mut LiquidGlassEngine) {
-        if self.is_open() {
-            unsafe {
-                let _ = DestroyWindow(self.state.hwnd.get());
-            }
-            engine.notify_window_closed();
         }
     }
 }
@@ -854,11 +881,15 @@ impl State {
         };
     }
     unsafe fn render(&self, h: HWND) -> Result<()> {
-        let mut engine = self.engine.borrow_mut();
+        let mut slot = self.engine.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(LiquidGlassEngine::new()?);
+        }
+        let engine = slot.as_mut().unwrap();
         engine.ensure_window_swap_chain(h.0 as isize)?;
         let write = engine.write.clone();
         let dc = engine.begin_frame()?;
-        let dpi = GetDpiForWindow(h) as f32;
+        let dpi = page_scale(h) * 96.;
         dc.SetDpi(dpi, dpi);
         let draw = self.page.borrow_mut().draw_settings_content(dc, &write);
         dc.SetDpi(96., 96.);
@@ -875,7 +906,7 @@ unsafe extern "system" fn wnd_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
     Rc::increment_strong_count(ptr);
     let state = Rc::from_raw(ptr);
     let page = &state.page;
-    let dpi = GetDpiForWindow(h) as f32 / 96.;
+    let dpi = page_scale(h);
     let mut pt = POINT {
         x: lp.0 as i16 as i32,
         y: (lp.0 >> 16) as i16 as i32,
@@ -889,10 +920,13 @@ unsafe extern "system" fn wnd_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             SetWindowLongPtrW(h, GWLP_USERDATA, 0);
             state.hwnd.set(HWND::default());
             drop(Rc::from_raw(ptr));
-            if let Ok(engine) = state.engine.try_borrow() {
-                engine.notify_window_closed();
+            let result = DefWindowProcW(h, msg, wp, lp);
+            // The overlay owns its own device. Release this window's resources directly.
+            if let Some(mut engine) = state.engine.take() {
+                engine.suspend_gpu();
             }
-            return DefWindowProcW(h, msg, wp, lp);
+            trim_process_memory();
+            return result;
         }
         WM_CLOSE => {
             let _ = DestroyWindow(h);
@@ -908,7 +942,12 @@ unsafe extern "system" fn wnd_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             } as isize)
         }
         WM_DPICHANGED => {
-            let r = *(lp.0 as *const RECT);
+            let suggested = *(lp.0 as *const RECT);
+            let monitor = MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST);
+            let scale = (wp.0 as u16) as f32 / 96.;
+            let r = crate::dpi::work_area(monitor).map_or(suggested, |area| {
+                window_bounds(area, scale, Some(suggested))
+            });
             let _ = SetWindowPos(
                 h,
                 None,
@@ -1043,13 +1082,42 @@ unsafe extern "system" fn wnd_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
     LRESULT(0)
 }
 #[test]
+fn settings_bounds_follow_monitor_dpi_and_work_area() {
+    let area = RECT {
+        left: -2560,
+        top: 40,
+        right: 0,
+        bottom: 2040,
+    };
+    for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+        let r = window_bounds(area, dpi, None);
+        assert_eq!((r.right - r.left) as f32, 476. * dpi);
+        assert_eq!((r.bottom - r.top) as f32, 808. * dpi);
+        let narrow = RECT { left: -720, ..area };
+        let fitted = window_bounds(narrow, dpi, None);
+        assert!(fitted.left >= narrow.left && fitted.right <= narrow.right);
+        let short = RECT {
+            bottom: 780,
+            ..area
+        };
+        let clamped = window_bounds(short, dpi, Some(RECT::default()));
+        assert!(clamped.right <= short.right && clamped.left >= short.left);
+        assert!(clamped.top >= short.top && clamped.bottom <= short.bottom);
+        assert_eq!(
+            window_bounds(area, dpi, Some(clamped)).bottom - clamped.top,
+            r.bottom - r.top
+        );
+    }
+}
+
+#[test]
 fn settings_window_lifecycle() -> Result<()> {
     let _com = crate::Com::new()?;
     let window = SettingsWindow::new(SettingsCallbacks {
         on_rebind_hotkeys: None,
         on_trigger_capture: None,
-        on_quit_app: None,
     });
+    assert!(window.state.engine.borrow().is_none());
     window.show_or_activate();
     assert!(window.is_open());
     let hwnd = window.state.hwnd.get();
@@ -1058,6 +1126,19 @@ fn settings_window_lifecycle() -> Result<()> {
         SendMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
     }
     assert!(!window.is_open());
+    assert!(window.state.engine.borrow().is_none());
+    window.show_or_activate();
+    assert!(window.is_open());
+    unsafe {
+        let hwnd = window.state.hwnd.get();
+        window.state.render(hwnd)?;
+        let dpi = page_scale(hwnd);
+        let point = LPARAM((444. * dpi) as isize | (((26. * dpi) as isize) << 16));
+        SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), point);
+        SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), point);
+    }
+    assert!(!window.is_open());
+    assert!(window.state.engine.borrow().is_none());
     Ok(())
 }
 
