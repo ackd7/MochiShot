@@ -222,6 +222,9 @@ impl LiquidGlassEngine {
                 ..Default::default()
             };
             let chain = factory.CreateSwapChainForHwnd(d, hwnd, &desc, None, None)?;
+            chain.cast::<IDXGISwapChain3>()?.SetColorSpace1(
+                windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            )?;
             let buffer: ID3D11Texture2D = chain.GetBuffer(0)?;
             let mut td = D3D11_TEXTURE2D_DESC::default();
             buffer.GetDesc(&mut td);

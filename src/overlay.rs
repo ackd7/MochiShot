@@ -1019,6 +1019,25 @@ mod tests {
         assert!(CaptureOverlay::default().self_test_render_pipeline())
     }
     #[test]
+    fn overlay_wic_pipeline_preserves_srgb_midgray() {
+        let engine = Engine::new().unwrap();
+        let mut pixels = vec![128; 32 * 32 * 4];
+        pixels.iter_mut().skip(3).step_by(4).for_each(|alpha| *alpha = 255);
+        let image = Image::new(32, 32, pixels);
+        let mark = Shape {
+            tool: Line,
+            from: (2., 2.),
+            to: (4., 4.),
+            width: 1.,
+            color: [0, 0, 0, 255],
+        };
+        let (result, width, height) =
+            draw::render_cropped_result(&engine, &image, (0, 0, 32, 32), &[mark], 8, 4).unwrap();
+        assert_eq!((width, height), (32, 32));
+        let offset = (20 * 32 + 20) * 4;
+        assert_eq!(result[offset..offset + 4], [128, 128, 128, 255]);
+    }
+    #[test]
     fn session() {
         unsafe {
             let mut o = CaptureOverlay::default();

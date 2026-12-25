@@ -454,6 +454,10 @@ fn run_self_test() -> i32 {
     // 5. Offline OCR engine init check
     let _ = ocr::initialize();
 
+    if !capture::self_test_capture_pipeline() {
+        return 15;
+    }
+
     // 6. D3D11 + D2D + HLSL Liquid Glass & Settings Preview PNG + Overlay Export Pipeline
     let Ok(mut engine) = glass::LiquidGlassEngine::new() else {
         return 20;

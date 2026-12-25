@@ -24,7 +24,9 @@ struct DisplayConfigState{advanced_color_enabled:bool,sdr_white_scale:f32}
 #[derive(Clone)]
 struct GdiMonitor{hmonitor:HMONITOR,rect:RECT,device_name:String,advanced_color_enabled:bool,sdr_white_scale:f32}
 
-fn sdr_white_scale_from_level(level:u32)->f32{(level as f32/1000.0).max(1.0)}
+fn sdr_white_scale_from_level(level:u32)->f32{
+if level==0{1.0}else{(level as f32/1000.0).clamp(0.1,20.0)}
+}
 
 fn half_to_f32(bits:u16)->f32{
 let sign=((bits as u32)&0x8000)<<16;
@@ -47,9 +49,12 @@ fn sanitize_scrgb(value:f32)->f32{
 if value.is_nan()||value<=0.0{0.0}else if value.is_infinite(){65504.0}else{value.min(65504.0)}
 }
 
-fn tone_map_scrgb_linear(r:f32,g:f32,b:f32,sdr_white_scale:f32)->[f32;3]{
-let scale=if sdr_white_scale.is_finite(){sdr_white_scale.max(1.0)}else{1.0};
-let mut rgb=[sanitize_scrgb(r)/scale,sanitize_scrgb(g)/scale,sanitize_scrgb(b)/scale];
+fn safe_sdr_white_scale(scale:f32)->f32{
+if scale.is_finite(){scale.clamp(0.1,20.0)}else{1.0}
+}
+
+fn tone_map_normalized_linear(mut rgb:[f32;3])->[f32;3]{
+for channel in &mut rgb{*channel=sanitize_scrgb(*channel).min(65504.0)}
 let peak=rgb[0].max(rgb[1]).max(rgb[2]);
 if peak>HDR_TONE_KNEE{
 let range=HDR_TONE_CEILING-HDR_TONE_KNEE;
@@ -58,6 +63,39 @@ let gain=compressed/peak;
 for channel in &mut rgb{*channel=(*channel*gain).clamp(0.0,1.0)}
 }
 rgb
+}
+
+fn tone_map_scrgb_linear(r:f32,g:f32,b:f32,sdr_white_scale:f32)->[f32;3]{
+let scale=safe_sdr_white_scale(sdr_white_scale);
+tone_map_normalized_linear([r/scale,g/scale,b/scale])
+}
+
+fn is_pq_color_space(color_space:DxgiCommon::DXGI_COLOR_SPACE_TYPE)->bool{
+matches!(color_space,DxgiCommon::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020|DxgiCommon::DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020)
+}
+
+fn pq_code_to_nits(code:f32)->f32{
+const M1:f32=2610.0/16384.0;
+const M2:f32=2523.0/4096.0*128.0;
+const C1:f32=3424.0/4096.0;
+const C2:f32=2413.0/4096.0*32.0;
+const C3:f32=2392.0/4096.0*32.0;
+let code=code.clamp(0.0,1.0);
+let powered=code.powf(1.0/M2);
+let numerator=(powered-C1).max(0.0);
+let denominator=(C2-C3*powered).max(f32::EPSILON);
+10000.0*(numerator/denominator).powf(1.0/M1)
+}
+
+fn tone_map_pq2020(r:f32,g:f32,b:f32,sdr_white_scale:f32)->[f32;3]{
+let scale=SDR_REFERENCE_NITS*safe_sdr_white_scale(sdr_white_scale);
+let(r,g,b)=(pq_code_to_nits(r)/scale,pq_code_to_nits(g)/scale,pq_code_to_nits(b)/scale);
+let rec709=[
+1.660491*r-0.587641*g-0.072850*b,
+-0.124550*r+1.132900*g-0.008349*b,
+-0.018151*r-0.100579*g+1.118730*b,
+];
+tone_map_normalized_linear(rec709.map(|channel|channel.max(0.0)))
 }
 
 fn linear_to_srgb(channel:f32)->f32{
@@ -73,9 +111,8 @@ rgb.map(|channel|(linear_to_srgb(channel)*255.0).round()as u8)
 unsafe fn display_config_states()->Vec<(String,DisplayConfigState)>{
 let flags=QDC_ONLY_ACTIVE_PATHS;
 let (mut path_count,mut mode_count)=(0u32,0u32);
-let mut status=QueryDisplayConfig(flags,&mut path_count,std::ptr::null_mut(),&mut mode_count,std::ptr::null_mut(),None);
-if status==ERROR_SUCCESS{return Vec::new()}
-if status!=ERROR_INSUFFICIENT_BUFFER{return Vec::new()}
+let mut status=GetDisplayConfigBufferSizes(flags,&mut path_count,&mut mode_count);
+if status!=ERROR_SUCCESS{return Vec::new()}
 let mut paths=Vec::new();
 for _ in 0..3{
 let mut path_buf=vec![DISPLAYCONFIG_PATH_INFO::default();path_count as usize];
@@ -133,12 +170,16 @@ monitors.push(GdiMonitor{hmonitor,rect:info.monitorInfo.rcMonitor,device_name:ut
 TRUE
 }
 
+fn monitor_name_matches(display_name:&str,device_name:&str)->bool{
+display_name.trim_end_matches('\0').eq_ignore_ascii_case(device_name.trim_end_matches('\0'))
+}
+
 fn current_monitors()->Vec<GdiMonitor>{
 let states=unsafe{display_config_states()};
 let mut monitors:Vec<GdiMonitor>=Vec::new();
 unsafe{let _=EnumDisplayMonitors(None,None,Some(enumerate_monitor),LPARAM((&raw mut monitors)as isize));}
 for monitor in &mut monitors{
-if let Some((_,state))=states.iter().find(|(name,_)|name.eq_ignore_ascii_case(&monitor.device_name)){
+if let Some((_,state))=states.iter().find(|(name,_)|monitor_name_matches(name,&monitor.device_name)){
 monitor.advanced_color_enabled=state.advanced_color_enabled;
 monitor.sdr_white_scale=state.sdr_white_scale;
 }
@@ -152,14 +193,9 @@ monitors.iter().find(|m|m.hmonitor.0==hmonitor.0).or_else(||monitors.iter().find
 }
 
 fn output_is_hdr(monitor:&GdiMonitor,desc:Option<&Dxgi::DXGI_OUTPUT_DESC1>)->bool{
-match desc{
-Some(desc)=>{
-if desc.ColorSpace==DxgiCommon::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020{return true}
-let known_sdr=matches!(desc.ColorSpace,DxgiCommon::DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709|DxgiCommon::DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020|DxgiCommon::DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
-monitor.advanced_color_enabled&&desc.MaxLuminance>SDR_REFERENCE_NITS&&!known_sdr
-}
-None=>monitor.advanced_color_enabled,
-}
+monitor.advanced_color_enabled||desc.is_some_and(|desc|matches!(desc.ColorSpace,
+DxgiCommon::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020|
+DxgiCommon::DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020))
 }
 
 fn output_dimensions(rect:RECT)->Option<(usize,usize)>{
@@ -222,7 +258,7 @@ output[index]=rgb[2];output[index+1]=rgb[1];output[index+2]=rgb[0];output[index+
 Ok(CapturedImage::new(dst_width as u32,dst_height as u32,output))
 }
 
-fn convert_bgra_surface(data:&[u8],row_pitch:usize,width:usize,height:usize,rotation:DxgiCommon::DXGI_MODE_ROTATION)->Result<CapturedImage>{
+fn convert_pq2020_surface(data:&[u8],row_pitch:usize,width:usize,height:usize,rotation:DxgiCommon::DXGI_MODE_ROTATION,sdr_white_scale:f32)->Result<CapturedImage>{
 let row_bytes=width.checked_mul(4).ok_or(E_INVALIDARG)?;
 let source_bytes=row_pitch.checked_mul(height).ok_or(E_INVALIDARG)?;
 if row_pitch<row_bytes||data.len()<source_bytes{return Err(E_INVALIDARG.into())}
@@ -233,66 +269,37 @@ for y in 0..height{
 let row=&data[y*row_pitch..y*row_pitch+row_bytes];
 for x in 0..width{
 let offset=x*4;
+let packed=u32::from_le_bytes([row[offset],row[offset+1],row[offset+2],row[offset+3]]);
+let red=((packed&0x03ff)as f32)/1023.0;
+let green=(((packed>>10)&0x03ff)as f32)/1023.0;
+let blue=(((packed>>20)&0x03ff)as f32)/1023.0;
+let rgb=tone_map_pq2020(red,green,blue,sdr_white_scale).map(|channel|(linear_to_srgb(channel)*255.0).round()as u8);
 let(dst_x,dst_y)=destination_position(x,y,width,height,rotation);
 let index=(dst_y*dst_width+dst_x)*4;
-output[index]=row[offset];output[index+1]=row[offset+1];output[index+2]=row[offset+2];output[index+3]=255;
+output[index]=rgb[2];output[index+1]=rgb[1];output[index+2]=rgb[0];output[index+3]=255;
 }
 }
 Ok(CapturedImage::new(dst_width as u32,dst_height as u32,output))
 }
 
-unsafe fn acquire_desktop_frame(duplication:&Dxgi::IDXGIOutputDuplication)->Result<Dxgi::IDXGIResource>{
-let mut last_error:Error=E_FAIL.into();
-for attempt in 0..FRAME_ATTEMPTS{
-let mut info=Dxgi::DXGI_OUTDUPL_FRAME_INFO::default();
-let mut resource=None;
-match duplication.AcquireNextFrame(FRAME_WAIT_MS,&mut info,&mut resource){
-Ok(())=>{
-if info.LastPresentTime!=0{
-if let Some(resource)=resource{return Ok(resource)}
-}
-let _=duplication.ReleaseFrame();
-if attempt+1<FRAME_ATTEMPTS{std::thread::sleep(std::time::Duration::from_millis(8))}
-}
-Err(error)=>{
-let code=error.code();
-if code==Dxgi::DXGI_ERROR_ACCESS_LOST||code==Dxgi::DXGI_ERROR_SESSION_DISCONNECTED{return Err(error)}
-if code!=Dxgi::DXGI_ERROR_WAIT_TIMEOUT&&attempt+1==FRAME_ATTEMPTS{return Err(error)}
-last_error=error;
-}
-}
-}
-Err(last_error)
+fn acquired_frame_is_usable(last_present_nonzero:bool,accumulated_nonzero:bool,has_content:bool)->bool{
+last_present_nonzero||accumulated_nonzero||has_content
 }
 
-unsafe fn capture_hdr_output(adapter:&Dxgi::IDXGIAdapter1,output:&Dxgi::IDXGIOutput,sdr_white_scale:f32,fallback_rotation:DxgiCommon::DXGI_MODE_ROTATION,rect:RECT)->Result<CapturedImage>{
-let dxgi_adapter:Dxgi::IDXGIAdapter=adapter.cast()?;
-let(mut device,mut context)=(None,None);
-D3D11CreateDevice(
-&dxgi_adapter,
-D3D_DRIVER_TYPE_UNKNOWN,
-HMODULE::default(),
-D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-Some(&[D3D_FEATURE_LEVEL_11_0,D3D_FEATURE_LEVEL_10_1,D3D_FEATURE_LEVEL_10_0]),
-D3D11_SDK_VERSION,
-Some(&mut device),
-None,
-Some(&mut context),
-)?;
-let device=device.ok_or(E_FAIL)?;
-let context=context.ok_or(E_FAIL)?;
-let formats=[DxgiCommon::DXGI_FORMAT_R16G16B16A16_FLOAT,DxgiCommon::DXGI_FORMAT_B8G8R8A8_UNORM];
-let duplication=if let Ok(output5)=output.cast::<Dxgi::IDXGIOutput5>(){
-match output5.DuplicateOutput1(&device,0,&formats){
-Ok(duplication)=>duplication,
-Err(_)=>output.cast::<Dxgi::IDXGIOutput1>()?.DuplicateOutput(&device)?,
+fn image_has_content(image:&CapturedImage)->bool{
+image.bgra.chunks_exact(4).any(|pixel|pixel[0]!=0||pixel[1]!=0||pixel[2]!=0)
 }
-}else{
-output.cast::<Dxgi::IDXGIOutput1>()?.DuplicateOutput(&device)?
-};
-let duplication_desc=duplication.GetDesc();
-let resource=acquire_desktop_frame(&duplication)?;
-let setup=(||->Result<(ID3D11Texture2D,D3D11_TEXTURE2D_DESC)>{
+
+unsafe fn nudge_desktop_composition(){
+let Ok(window)=CreateWindowExW(WS_EX_LAYERED|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,w!("STATIC"),None,WS_POPUP,0,0,2,2,None,None,None,None)else{return};
+let _=SetLayeredWindowAttributes(window,COLORREF(0),0,LWA_ALPHA);
+let _=ShowWindow(window,SW_SHOWNOACTIVATE);
+let _=DwmFlush();
+let _=DestroyWindow(window);
+let _=DwmFlush();
+}
+
+unsafe fn decode_duplicated_frame(resource:&Dxgi::IDXGIResource,device:&ID3D11Device,context:&ID3D11DeviceContext,duplication_desc:&Dxgi::DXGI_OUTDUPL_DESC,color_space:Option<DxgiCommon::DXGI_COLOR_SPACE_TYPE>,sdr_white_scale:f32,fallback_rotation:DxgiCommon::DXGI_MODE_ROTATION,rect:RECT)->Result<CapturedImage>{
 let texture:ID3D11Texture2D=resource.cast()?;
 let mut texture_desc=D3D11_TEXTURE2D_DESC::default();
 texture.GetDesc(&mut texture_desc);
@@ -313,12 +320,6 @@ let mut staging=None;
 device.CreateTexture2D(&staging_desc,None,Some(&mut staging))?;
 let staging=staging.ok_or(E_FAIL)?;
 context.CopyResource(&staging,&texture);
-Ok((staging,texture_desc))
-})();
-let _=duplication.ReleaseFrame();
-drop(resource);
-drop(duplication);
-let(staging,texture_desc)=setup?;
 let mut mapped=D3D11_MAPPED_SUBRESOURCE::default();
 context.Map(&staging,0,D3D11_MAP_READ,0,Some(&mut mapped))?;
 let converted=(||->Result<CapturedImage>{
@@ -333,15 +334,55 @@ let bytes=row_pitch.checked_mul(height).ok_or(E_INVALIDARG)?;
 let data=std::slice::from_raw_parts(mapped.pData.cast::<u8>(),bytes);
 match texture_desc.Format{
 DxgiCommon::DXGI_FORMAT_R16G16B16A16_FLOAT=>convert_float_surface(data,row_pitch,width,height,rotation,sdr_white_scale),
-DxgiCommon::DXGI_FORMAT_B8G8R8A8_UNORM=>convert_bgra_surface(data,row_pitch,width,height,rotation),
-_=>Err(E_FAIL.into()),
+DxgiCommon::DXGI_FORMAT_R10G10B10A2_UNORM if color_space.is_some_and(is_pq_color_space)=>convert_pq2020_surface(data,row_pitch,width,height,rotation,sdr_white_scale),
+_=>Err(Dxgi::DXGI_ERROR_UNSUPPORTED.into()),
 }
 })();
 context.Unmap(&staging,0);
-drop(staging);
-drop(context);
-drop(device);
 converted
+}
+
+unsafe fn capture_hdr_output(adapter:&Dxgi::IDXGIAdapter1,output:&Dxgi::IDXGIOutput,sdr_white_scale:f32,color_space:Option<DxgiCommon::DXGI_COLOR_SPACE_TYPE>,fallback_rotation:DxgiCommon::DXGI_MODE_ROTATION,rect:RECT)->Result<CapturedImage>{
+let dxgi_adapter:Dxgi::IDXGIAdapter=adapter.cast()?;
+let(mut device,mut context)=(None,None);
+D3D11CreateDevice(
+&dxgi_adapter,
+D3D_DRIVER_TYPE_UNKNOWN,
+HMODULE::default(),
+D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+Some(&[D3D_FEATURE_LEVEL_11_0,D3D_FEATURE_LEVEL_10_1,D3D_FEATURE_LEVEL_10_0]),
+D3D11_SDK_VERSION,
+Some(&mut device),
+None,
+Some(&mut context),
+)?;
+let device=device.ok_or(E_FAIL)?;
+let context=context.ok_or(E_FAIL)?;
+let formats=[DxgiCommon::DXGI_FORMAT_R16G16B16A16_FLOAT,DxgiCommon::DXGI_FORMAT_R10G10B10A2_UNORM];
+let output5=output.cast::<Dxgi::IDXGIOutput5>()?;
+let duplication=output5.DuplicateOutput1(&device,0,&formats)?;
+let duplication_desc=duplication.GetDesc();
+for _ in 0..FRAME_ATTEMPTS{
+let mut info=Dxgi::DXGI_OUTDUPL_FRAME_INFO::default();
+let mut resource=None;
+match duplication.AcquireNextFrame(FRAME_WAIT_MS,&mut info,&mut resource){
+Ok(())=>{
+if let Some(resource)=resource{
+let decoded=decode_duplicated_frame(&resource,&device,&context,&duplication_desc,color_space,sdr_white_scale,fallback_rotation,rect);
+let _=duplication.ReleaseFrame();
+drop(resource);
+let image=decoded?;
+if acquired_frame_is_usable(info.LastPresentTime!=0,info.AccumulatedFrames!=0,image_has_content(&image)){return Ok(image)}
+}else{
+let _=duplication.ReleaseFrame();
+}
+}
+Err(error) if error.code()==Dxgi::DXGI_ERROR_WAIT_TIMEOUT=>{}
+Err(error)=>return Err(error),
+}
+nudge_desktop_composition();
+}
+Err(Dxgi::DXGI_ERROR_WAIT_TIMEOUT.into())
 }
 
 fn overlay_image(base:&mut CapturedImage,overlay:&CapturedImage,offset_x:i32,offset_y:i32){
@@ -370,26 +411,35 @@ base.bgra[dst..dst+copy_width*4].copy_from_slice(&overlay.bgra[src..src+copy_wid
 }
 }
 
-unsafe fn overlay_hdr_displays(image:&mut CapturedImage,virtual_x:i32,virtual_y:i32){
+unsafe fn overlay_hdr_displays(image:&mut CapturedImage,virtual_x:i32,virtual_y:i32)->Result<()>{
 let monitors=current_monitors();
-if monitors.is_empty(){return}
-let Ok(factory)=Dxgi::CreateDXGIFactory1::<Dxgi::IDXGIFactory1>()else{return};
+if monitors.is_empty(){return Err(E_FAIL.into())}
+let factory=Dxgi::CreateDXGIFactory1::<Dxgi::IDXGIFactory1>()?;
+let mut captured_rects=Vec::new();
 for adapter_index in 0..{
 let Ok(adapter)=factory.EnumAdapters1(adapter_index)else{break};
 for output_index in 0..{
 let Ok(output)=adapter.EnumOutputs(output_index)else{break};
 let Ok(base_desc)=output.GetDesc()else{continue};
 if !base_desc.AttachedToDesktop.as_bool(){continue}
-let Some(monitor)=find_monitor(&monitors,base_desc.Monitor,base_desc.DesktopCoordinates)else{continue};
 let desc1=output.cast::<Dxgi::IDXGIOutput6>().ok().and_then(|output|output.GetDesc1().ok());
+let Some(monitor)=find_monitor(&monitors,base_desc.Monitor,base_desc.DesktopCoordinates)else{
+if desc1.as_ref().is_some_and(|desc|is_pq_color_space(desc.ColorSpace)){return Err(E_FAIL.into())}
+continue
+};
 if !output_is_hdr(monitor,desc1.as_ref()){continue}
 let rect=desc1.as_ref().map(|desc|desc.DesktopCoordinates).unwrap_or(base_desc.DesktopCoordinates);
 let rotation=desc1.as_ref().map(|desc|desc.Rotation).unwrap_or(DxgiCommon::DXGI_MODE_ROTATION_IDENTITY);
-if let Ok(overlay)=capture_hdr_output(&adapter,&output,monitor.sdr_white_scale,rotation,rect){
+let color_space=desc1.as_ref().map(|desc|desc.ColorSpace);
+let overlay=capture_hdr_output(&adapter,&output,monitor.sdr_white_scale,color_space,rotation,rect)?;
 overlay_image(image,&overlay,rect.left-virtual_x,rect.top-virtual_y);
+captured_rects.push(rect);
 }
 }
+for monitor in &monitors{
+if monitor.advanced_color_enabled&&!captured_rects.iter().any(|&rect|same_rect(rect,monitor.rect)){return Err(Dxgi::DXGI_ERROR_NOT_FOUND.into())}
 }
+Ok(())
 }
 
 fn capture_gdi_rect(x:i32,y:i32,w:i32,h:i32)->Result<CapturedImage>{unsafe{
@@ -407,8 +457,14 @@ let _=DeleteDC(mem);ReleaseDC(None,dc);result}}
 pub fn capture_virtual_desktop()->Result<CapturedImage>{
 let(x,y,w,h)=(unsafe{GetSystemMetrics(SM_XVIRTUALSCREEN)},unsafe{GetSystemMetrics(SM_YVIRTUALSCREEN)},unsafe{GetSystemMetrics(SM_CXVIRTUALSCREEN)},unsafe{GetSystemMetrics(SM_CYVIRTUALSCREEN)});
 let mut image=capture_gdi_rect(x,y,w,h)?;
-unsafe{overlay_hdr_displays(&mut image,x,y)}
+unsafe{overlay_hdr_displays(&mut image,x,y)?}
 Ok(image)
+}
+pub fn self_test_capture_pipeline()->bool{
+let monitors=current_monitors();
+if monitors.is_empty(){return false}
+let(w,h)=(unsafe{GetSystemMetrics(SM_CXVIRTUALSCREEN)},unsafe{GetSystemMetrics(SM_CYVIRTUALSCREEN)});
+matches!(capture_virtual_desktop(),Ok(image) if image.valid()&&image.width==w as u32&&image.height==h as u32)
 }
 pub fn visible_windows()->Result<Vec<(HWND,RECT)>>{
 unsafe extern "system" fn visit(hwnd:HWND,p:LPARAM)->BOOL{
@@ -515,7 +571,55 @@ fn sdr_white_level_is_normalized_and_protected(){
 assert_eq!(sdr_white_scale_from_level(1000),1.0);
 assert_eq!(sdr_white_scale_from_level(3000),3.0);
 assert_eq!(sdr_white_scale_from_level(0),1.0);
-assert_eq!(sdr_white_scale_from_level(500),1.0);
+assert_eq!(sdr_white_scale_from_level(500),0.5);
+assert_eq!(sdr_white_scale_from_level(2250),2.25);
+assert_eq!(safe_sdr_white_scale(f32::NAN),1.0);
+}
+
+#[test]
+fn local_hdr_reference_gray_uses_sdr_white_scale(){
+let raw=0.4855957;
+assert_eq!(tone_map_scrgb_to_srgb(raw,raw,raw,2.25),[128,128,128]);
+assert_eq!(tone_map_scrgb_to_srgb(raw,raw,raw,1.0),[185,185,185]);
+}
+
+#[test]
+fn zero_timestamp_frame_is_accepted_when_it_contains_desktop_content(){
+assert!(!acquired_frame_is_usable(false,false,false));
+assert!(acquired_frame_is_usable(false,false,true));
+assert!(acquired_frame_is_usable(true,false,false));
+assert!(acquired_frame_is_usable(false,true,false));
+}
+
+#[test]
+fn display_device_names_are_nul_trimmed_and_case_insensitive(){
+assert!(monitor_name_matches("\\\\.\\DISPLAY1\0","\\\\.\\display1"));
+assert!(!monitor_name_matches("\\\\.\\DISPLAY1","\\\\.\\DISPLAY10"));
+}
+
+#[test]
+fn pq2020_is_decoded_to_relative_linear_rec709(){
+assert!(is_pq_color_space(DxgiCommon::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020));
+assert!(is_pq_color_space(DxgiCommon::DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020));
+assert!(!is_pq_color_space(DxgiCommon::DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709));
+assert_eq!(pq_code_to_nits(0.0),0.0);
+assert!((pq_code_to_nits(0.5080784)-100.0).abs()<0.02);
+assert!((pq_code_to_nits(1.0)-10000.0).abs()<0.1);
+let rgb=tone_map_pq2020(0.5080784,0.5080784,0.5080784,2.25);
+let expected=100.0/(80.0*2.25);
+assert!((rgb[0]-expected).abs()<0.001);
+assert!((rgb[1]-expected).abs()<0.001);
+assert!((rgb[2]-expected).abs()<0.001);
+let source=[0u32,300,600,900].map(|code|code|(code<<10)|(code<<20)|(3<<30));
+let mut packed=Vec::new();
+for value in source{
+packed.extend_from_slice(&value.to_le_bytes());
+}
+let image=convert_pq2020_surface(&packed,16,4,1,DxgiCommon::DXGI_MODE_ROTATION_IDENTITY,2.25).unwrap();
+assert_eq!(image.bgra[..4],[0,0,0,255]);
+assert!(image.bgra[4..7].iter().all(|&channel|channel>0&&channel<255));
+assert!(image.bgra[12..15].iter().all(|&channel|channel>0&&channel<255));
+assert!(image.bgra.chunks_exact(4).all(|pixel|pixel[3]==255));
 }
 
 #[test]
@@ -555,4 +659,5 @@ assert_eq!(effective_rotation(1024,768,portrait,DxgiCommon::DXGI_MODE_ROTATION_R
 assert_eq!(effective_rotation(768,1024,portrait,DxgiCommon::DXGI_MODE_ROTATION_ROTATE90),DxgiCommon::DXGI_MODE_ROTATION_IDENTITY);
 assert_eq!(effective_rotation(1024,768,landscape,DxgiCommon::DXGI_MODE_ROTATION_ROTATE180),DxgiCommon::DXGI_MODE_ROTATION_ROTATE180);
 }
+
 }
