@@ -121,10 +121,29 @@ pub fn format_hotkey(h: HotkeyBinding) -> String {
     v.join(" + ")
 }
 pub fn config_path() -> std::path::PathBuf {
-    std::env::var_os("APPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_default()
-        .join("MochiShot/config.ini")
+    let exe = std::env::current_exe().ok();
+    let appdata = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
+    config_path_for(exe.as_deref(), appdata.as_deref())
+}
+
+fn config_path_for(
+    exe: Option<&std::path::Path>,
+    appdata: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    if let Some(directory) = exe.and_then(std::path::Path::parent) {
+        let portable_config = directory.join("config.ini");
+        if portable_config.is_file()
+            || directory.join("MochiShot.portable").is_file()
+            || directory.join("portable").is_file()
+        {
+            return portable_config;
+        }
+    }
+
+    appdata
+        .unwrap_or_else(|| std::path::Path::new(""))
+        .join("MochiShot")
+        .join("config.ini")
 }
 
 use std::{fs, io, path::Path};
@@ -474,6 +493,50 @@ fn startup_paths() {
         path
     ));
 }
+
+#[test]
+fn portable_config_path_is_selected_before_appdata() -> io::Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "mochishot-portable-config-path-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let app_dir = root.join("app");
+    let roaming = root.join("roaming");
+    fs::create_dir_all(&app_dir)?;
+    fs::create_dir_all(&roaming)?;
+
+    let exe = app_dir.join("MochiShot.exe");
+    let local_config = app_dir.join("config.ini");
+    let roaming_config = roaming.join("MochiShot").join("config.ini");
+    assert_eq!(
+        config_path_for(Some(&exe), Some(&roaming)),
+        roaming_config
+    );
+
+    fs::write(app_dir.join("MochiShot.portable"), "")?;
+    assert_eq!(
+        config_path_for(Some(&exe), Some(&roaming)),
+        local_config
+    );
+
+    fs::remove_file(app_dir.join("MochiShot.portable"))?;
+    fs::write(&local_config, "[MochiShot]\r\n")?;
+    assert_eq!(
+        config_path_for(Some(&exe), Some(&roaming)),
+        local_config
+    );
+
+    fs::remove_file(&local_config)?;
+    fs::write(app_dir.join("portable"), "")?;
+    assert_eq!(
+        config_path_for(Some(&exe), Some(&roaming)),
+        local_config
+    );
+
+    fs::remove_dir_all(root)
+}
+
 pub fn is_windows_dark_theme_active() -> bool {
     unsafe {
         let mut value = 1u32;

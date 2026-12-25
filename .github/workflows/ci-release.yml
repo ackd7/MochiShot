@@ -43,31 +43,70 @@ jobs:
           }
           Write-Host "All automated self-tests passed (ExitCode = 0)."
 
-      - name: Package Portable Artifacts & Checksums
+      - name: Build Windows Installer (Inno Setup)
         shell: pwsh
         run: |
-          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "dev-${{ github.sha }}".Substring(0, 11) }
-          New-Item -ItemType Directory -Force dist, stage | Out-Null
-
-          $exeName = "MochiShot-$tag-win-x64.exe"
-          $zipName = "MochiShot-$tag-win-x64-portable.zip"
-
-          Copy-Item "target\release\MochiShot.exe" "dist\$exeName"
-          Copy-Item "target\release\MochiShot.exe" "stage\MochiShot.exe"
-          Copy-Item "README.md" "stage\README.md"
-          Copy-Item "LICENSE" "stage\LICENSE"
-
-          Compress-Archive -Path "stage\*" -DestinationPath "dist\$zipName" -Force
-
-          Push-Location dist
-          $hashes = Get-ChildItem -File | ForEach-Object {
-            $h = (Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLower()
-            "$h  $($_.Name)"
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
+          $version = if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $env:GITHUB_REF_NAME -replace '^[vV]', ''
+          } else {
+            (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           }
-          $hashes | Out-File -FilePath "SHA256SUMS.txt" -Encoding utf8
-          Get-Content "SHA256SUMS.txt"
-          Get-ChildItem -File | Select-Object Name, Length
-          Pop-Location
+
+          $candidates = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe",
+            (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
+          )
+          $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $command = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($command) {
+              $iscc = $command.Source
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+            }
+            $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe was not found after installing Inno Setup."
+          }
+
+          $sourceExe = (Resolve-Path "target\release\MochiShot.exe").Path
+          $outputDir = Join-Path (Get-Location) "dist"
+          New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
+
+          & $iscc /Qp "/DAppVersion=$version" "/DSourceExe=$sourceExe" "/DOutputDir=$outputDir" "/DOutputBaseFilename=MochiShot-$tag-win-x64-setup" "installer\MochiShot.iss"
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Package Portable Single-File & Checksums
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
+          $setupName = "MochiShot-$tag-win-x64-setup.exe"
+          $portableName = "MochiShot-$tag-win-x64-portable.exe"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          Copy-Item -LiteralPath "target\release\MochiShot.exe" -Destination "dist\$portableName" -Force
+
+          $artifacts = @($setupName, $portableName)
+          $missing = $artifacts | Where-Object { -not (Test-Path -LiteralPath (Join-Path "dist" $_)) }
+          if ($missing) {
+            throw "Missing release artifacts: $($missing -join ', ')"
+          }
+          $hashes = $artifacts | ForEach-Object {
+            $h = (Get-FileHash -LiteralPath (Join-Path "dist" $_) -Algorithm SHA256).Hash.ToLower()
+            "$h  $_"
+          }
+          $hashes | Set-Content -LiteralPath "dist\SHA256SUMS.txt" -Encoding ascii
+          Get-Content -LiteralPath "dist\SHA256SUMS.txt"
+          Get-ChildItem -LiteralPath "dist" -File | Select-Object Name, Length
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
@@ -87,8 +126,8 @@ jobs:
             超轻量级纯原生 Rust Windows 截图与批注工具，功能对标 [mg-chao/snow-shot](https://github.com/mg-chao/snow-shot)，UI 美学与 G2 连续曲率圆角 / 液态玻璃致敬 [feice11/mochi-compose](https://github.com/feice11/mochi-compose)。
 
             ### 📦 下载说明
-            - **`MochiShot-${{ github.ref_name }}-win-x64.exe`**：单文件免安装独立可执行程序（零 WebView2 / 零 JVM 依赖，双击即用）
-            - **`MochiShot-${{ github.ref_name }}-win-x64-portable.zip`**：便携压缩包（含可执行文件、说明文档与开源协议）
+            - **`MochiShot-${{ github.ref_name }}-win-x64-setup.exe`**：专业安装版；默认当前用户免 UAC 安装，也可在向导中选择所有用户安装。包含开始菜单快捷方式、可选桌面快捷方式与可选开机静默自启动
+            - **`MochiShot-${{ github.ref_name }}-win-x64-portable.exe`**：便携单文件版；真正零外部依赖，下载后可直接双击运行。同目录存在 `config.ini` 或 `MochiShot.portable` 时优先使用同目录配置
             - **`SHA256SUMS.txt`**：文件完整性校验值
 
             ### 🚀 v2.0.0 核心升级

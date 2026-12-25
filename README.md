@@ -21,6 +21,22 @@
 
 ---
 
+## 📦 下载与使用
+
+GitHub Release 同时提供 Windows x64 安装版与便携单文件版，并附带 `SHA256SUMS.txt`。
+
+### 安装版
+
+下载 `MochiShot-<tag>-win-x64-setup.exe` 并运行安装向导。默认以当前用户身份安装，无需 UAC 提权；也可以在向导中选择为所有用户安装。安装器提供开始菜单快捷方式，以及默认不勾选的桌面快捷方式和“开机静默自启动”任务。安装、覆盖升级或卸载前会先关闭正在运行的 MochiShot；卸载时会清理 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MochiShot` 自启项。
+
+### 便携单文件版
+
+下载 `MochiShot-<tag>-win-x64-portable.exe` 后即可直接双击运行，不需要解压，也没有 WebView2、JVM 等外部运行时依赖。为避免把程序放到桌面运行时在桌面生成配置文件，默认仍使用 `%APPDATA%\MochiShot\config.ini`。
+
+如需让配置跟随便携版移动，请在 exe 同目录创建空的 `MochiShot.portable` 标记文件，或事先放入 `config.ini`。检测到其中任意一项后，MochiShot 会优先读写 exe 同目录的 `config.ini`；请确保该目录可写。
+
+---
+
 ## ✨ 特性亮点
 
 - **纯原生 Rust · 极致轻量与低内存**：
