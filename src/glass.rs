@@ -86,24 +86,7 @@ struct Gpu {
     captured: bool,
 }
 impl Gpu {
-    unsafe fn create(driver: D3D_DRIVER_TYPE) -> Result<Self> {
-        let (mut device, mut ctx) = (None, None);
-        D3D11CreateDevice(
-            None,
-            driver,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(&[
-                D3D_FEATURE_LEVEL_11_0,
-                D3D_FEATURE_LEVEL_10_1,
-                D3D_FEATURE_LEVEL_10_0,
-            ]),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut ctx),
-        )?;
-        let device = device.unwrap();
+    unsafe fn from_device(device: ID3D11Device, ctx: ID3D11DeviceContext) -> Result<Self> {
         let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let dx: IDXGIDevice = device.cast()?;
         let dc = factory
@@ -126,13 +109,32 @@ impl Gpu {
             window: None,
             dc,
             device,
-            ctx: ctx.unwrap(),
+            ctx,
             vs: vs.unwrap(),
             liquid: liquid.unwrap(),
             frost: frost.unwrap(),
             drawing: false,
             captured: false,
         })
+    }
+    unsafe fn create(driver: D3D_DRIVER_TYPE) -> Result<Self> {
+        let (mut device, mut ctx) = (None, None);
+        D3D11CreateDevice(
+            None,
+            driver,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&[
+                D3D_FEATURE_LEVEL_11_0,
+                D3D_FEATURE_LEVEL_10_1,
+                D3D_FEATURE_LEVEL_10_0,
+            ]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut ctx),
+        )?;
+        Self::from_device(device.unwrap(), ctx.unwrap())
     }
     unsafe fn init() -> Result<Self> {
         Self::create(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| Self::create(D3D_DRIVER_TYPE_WARP))
@@ -184,6 +186,18 @@ impl LiquidGlassEngine {
                 _com: com,
             })
         }
+    }
+    pub fn adopt_d3d11(
+        &mut self,
+        device: ID3D11Device,
+        ctx: ID3D11DeviceContext,
+    ) -> Result<()> {
+        if self.gpu.is_none() {
+            unsafe {
+                self.gpu = Some(Gpu::from_device(device, ctx)?);
+            }
+        }
+        Ok(())
     }
     pub fn ensure_window_swap_chain(&mut self, window: isize) -> Result<()> {
         unsafe {

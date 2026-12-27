@@ -223,7 +223,7 @@ unsafe fn upload(rt: &ID2D1RenderTarget, img: &Image) -> Result<ID2D1Bitmap> {
 }
 impl Session {
     unsafe fn open(&mut self, ptr: isize) -> Result<()> {
-        let img = capture::capture_virtual_desktop()?;
+        let (img, shared_gpu) = capture::capture_virtual_desktop_with_device()?;
         let (x, y) = (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
             GetSystemMetrics(SM_YVIRTUALSCREEN),
@@ -278,6 +278,9 @@ impl Session {
         )?;
         self.hwnd = hwnd;
         let mut e = Engine::new()?;
+        if let Some((device, ctx)) = shared_gpu {
+            let _ = e.adopt_d3d11(device, ctx);
+        }
         e.ensure_window_swap_chain(hwnd.0 as isize)?;
         self.engine = Some(e);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);

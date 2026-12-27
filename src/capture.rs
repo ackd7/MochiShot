@@ -9,15 +9,23 @@ for (dx,dy) in [(1,0),(0,1)]{let src=self.bgra.clone();for y in 0..h{for x in 0.
 for c in 0..4{pixel[c]+=k*src[j+c]as f32}}
 self.bgra[((y*w+x)*4)as usize..][..4].copy_from_slice(&pixel.map(|v|(v/sum).round()as u8))}}}}
 }
-use windows::{core::*,Win32::{Devices::Display::*,Foundation::*,Graphics::{Direct3D::*,Direct3D11::*,Dwm::*,Dxgi::{self,Common as DxgiCommon},Gdi::*,Imaging::*},System::{Com::*,DataExchange::*,Memory::*},UI::{WindowsAndMessaging::*,Controls::Dialogs::*}}};
-use std::{path::{Path,PathBuf},os::windows::ffi::OsStringExt};
+use windows::{core::*,Win32::{Devices::Display::*,Foundation::*,Graphics::{Direct3D::{Fxc::D3DCompile,*},Direct3D11::*,Dwm::*,Dxgi::{self,Common as DxgiCommon},Gdi::*,Imaging::*},System::{Com::{StructuredStorage::*,*},DataExchange::*,Memory::*},UI::{WindowsAndMessaging::*,Controls::Dialogs::*}}};
+use std::{path::{Path,PathBuf},os::windows::ffi::OsStringExt,sync::OnceLock,time::Duration};
 fn header(w:i32,h:i32)->BITMAPINFOHEADER{BITMAPINFOHEADER{biSize:size_of::<BITMAPINFOHEADER>()as u32,biWidth:w,biHeight:-h,biPlanes:1,biBitCount:32,biCompression:BI_RGB.0,..Default::default()}}
 
 const SDR_REFERENCE_NITS:f32=80.0;
 const HDR_TONE_KNEE:f32=0.97;
 const HDR_TONE_CEILING:f32=0.99;
-const FRAME_WAIT_MS:u32=50;
-const FRAME_ATTEMPTS:usize=4;
+const FRAME_WAIT_MS:u32=25;
+const FRAME_ATTEMPTS:usize=5;
+const SRGB_LUT_SIZE:usize=4096;
+
+fn linear_to_srgb_u8(channel:f32)->u8{
+static LUT:OnceLock<Vec<u8>>=OnceLock::new();
+let lut=LUT.get_or_init(||{(0..=SRGB_LUT_SIZE).map(|i|{(linear_to_srgb(i as f32/SRGB_LUT_SIZE as f32)*255.0).round()as u8}).collect()});
+let idx=(channel.clamp(0.0,1.0)*SRGB_LUT_SIZE as f32).round()as usize;
+lut[idx.min(SRGB_LUT_SIZE)]
+}
 
 #[derive(Clone,Copy,Default)]
 struct DisplayConfigState{advanced_color_enabled:bool,sdr_white_scale:f32}
@@ -105,7 +113,7 @@ if channel<=0.0031308{12.92*channel}else{1.055*channel.powf(1.0/2.4)-0.055}
 
 fn tone_map_scrgb_to_srgb(r:f32,g:f32,b:f32,sdr_white_scale:f32)->[u8;3]{
 let rgb=tone_map_scrgb_linear(r,g,b,sdr_white_scale);
-rgb.map(|channel|(linear_to_srgb(channel)*255.0).round()as u8)
+rgb.map(linear_to_srgb_u8)
 }
 
 unsafe fn display_config_states()->Vec<(String,DisplayConfigState)>{
@@ -273,7 +281,7 @@ let packed=u32::from_le_bytes([row[offset],row[offset+1],row[offset+2],row[offse
 let red=((packed&0x03ff)as f32)/1023.0;
 let green=(((packed>>10)&0x03ff)as f32)/1023.0;
 let blue=(((packed>>20)&0x03ff)as f32)/1023.0;
-let rgb=tone_map_pq2020(red,green,blue,sdr_white_scale).map(|channel|(linear_to_srgb(channel)*255.0).round()as u8);
+let rgb=tone_map_pq2020(red,green,blue,sdr_white_scale).map(linear_to_srgb_u8);
 let(dst_x,dst_y)=destination_position(x,y,width,height,rotation);
 let index=(dst_y*dst_width+dst_x)*4;
 output[index]=rgb[2];output[index+1]=rgb[1];output[index+2]=rgb[0];output[index+3]=255;
@@ -296,7 +304,195 @@ let _=SetLayeredWindowAttributes(window,COLORREF(0),0,LWA_ALPHA);
 let _=ShowWindow(window,SW_SHOWNOACTIVATE);
 let _=DwmFlush();
 let _=DestroyWindow(window);
-let _=DwmFlush();
+}
+
+const HDR_SHADER_SOURCE:&str=r#"
+Texture2D<float4> src_tex : register(t0);
+cbuffer Params : register(b0) {
+    float inv_sdr_white;
+    uint src_width;
+    uint src_height;
+    uint rotation;
+};
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    return float4(id == 1 ? 3.0 : -1.0, id == 2 ? -3.0 : 1.0, 0.0, 1.0);
+}
+int2 source_coord(uint2 dst) {
+    if (rotation == 1) return int2(dst.y, src_height - 1 - dst.x);
+    if (rotation == 2) return int2(src_width - 1 - dst.x, src_height - 1 - dst.y);
+    if (rotation == 3) return int2(src_width - 1 - dst.y, dst.x);
+    return int2(dst.x, dst.y);
+}
+float sanitize(float v) {
+    if (!(v > 0.0)) return 0.0;
+    return min(v, 65504.0);
+}
+float3 tonemap_and_srgb(float3 rgb) {
+    rgb = float3(sanitize(rgb.r), sanitize(rgb.g), sanitize(rgb.b));
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    if (peak > 0.97) {
+        float range = 0.02;
+        float compressed = 0.97 + range * (1.0 - exp(-(peak - 0.97) / range));
+        rgb = saturate(rgb * (compressed / peak));
+    }
+    rgb = saturate(rgb);
+    float3 lo = 12.92 * rgb;
+    float3 hi = 1.055 * pow(max(rgb, 0.0031308), 1.0 / 2.4) - 0.055;
+    return float3(
+        rgb.r <= 0.0031308 ? lo.r : hi.r,
+        rgb.g <= 0.0031308 ? lo.g : hi.g,
+        rgb.b <= 0.0031308 ? lo.b : hi.b
+    );
+}
+float4 ps_scrgb(float4 p : SV_Position) : SV_Target {
+    float3 c = src_tex.Load(int3(source_coord(uint2(p.xy)), 0)).rgb;
+    return float4(tonemap_and_srgb(c * inv_sdr_white), 1.0);
+}
+float pq_to_nits(float code) {
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 4096.0 * 128.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 4096.0 * 32.0;
+    const float c3 = 2392.0 / 4096.0 * 32.0;
+    float powered = pow(saturate(code), 1.0 / m2);
+    float num = max(powered - c1, 0.0);
+    float den = max(c2 - c3 * powered, 1e-6);
+    return 10000.0 * pow(num / den, 1.0 / m1);
+}
+float4 ps_pq(float4 p : SV_Position) : SV_Target {
+    float3 c = src_tex.Load(int3(source_coord(uint2(p.xy)), 0)).rgb;
+    float s = inv_sdr_white / 80.0;
+    float r = pq_to_nits(c.r) * s;
+    float g = pq_to_nits(c.g) * s;
+    float b = pq_to_nits(c.b) * s;
+    float3 rec709 = float3(
+        1.660491 * r - 0.587641 * g - 0.072850 * b,
+        -0.124550 * r + 1.132900 * g - 0.008349 * b,
+        -0.018151 * r - 0.100579 * g + 1.118730 * b
+    );
+    return float4(tonemap_and_srgb(max(rec709, 0.0)), 1.0);
+}
+"#;
+
+#[repr(C)]
+struct HdrShaderParams{inv_sdr_white:f32,src_width:u32,src_height:u32,rotation:u32}
+
+unsafe fn compile_hdr_shader(entry:PCSTR,target:PCSTR)->Result<Vec<u8>>{
+let mut blob=None;
+D3DCompile(HDR_SHADER_SOURCE.as_ptr().cast(),HDR_SHADER_SOURCE.len(),None,None,None,entry,target,0,0,&mut blob,None)?;
+let blob=blob.ok_or(E_FAIL)?;
+Ok(std::slice::from_raw_parts(blob.GetBufferPointer().cast(),blob.GetBufferSize()).to_vec())
+}
+
+fn hdr_shader_bytecode()->Result<&'static [Vec<u8>;3]>{
+static CACHE:OnceLock<[Vec<u8>;3]>=OnceLock::new();
+if let Some(cached)=CACHE.get(){return Ok(cached)}
+let compiled=unsafe{[
+compile_hdr_shader(s!("vs"),s!("vs_4_0"))?,
+compile_hdr_shader(s!("ps_scrgb"),s!("ps_4_0"))?,
+compile_hdr_shader(s!("ps_pq"),s!("ps_4_0"))?,
+]};
+let _=CACHE.set(compiled);
+CACHE.get().ok_or_else(||E_FAIL.into())
+}
+
+unsafe fn convert_hdr_on_gpu(texture:&ID3D11Texture2D,texture_desc:&D3D11_TEXTURE2D_DESC,device:&ID3D11Device,context:&ID3D11DeviceContext,rotation:DxgiCommon::DXGI_MODE_ROTATION,sdr_white_scale:f32,is_pq:bool)->Result<CapturedImage>{
+let(width,height)=(texture_desc.Width as usize,texture_desc.Height as usize);
+let(dst_width,dst_height)=rotated_dimensions(width,height,rotation);
+let srv_tex=if (texture_desc.BindFlags&D3D11_BIND_SHADER_RESOURCE.0 as u32)!=0{
+texture.clone()
+}else{
+let copy_desc=D3D11_TEXTURE2D_DESC{
+Width:texture_desc.Width,Height:texture_desc.Height,MipLevels:1,ArraySize:1,
+Format:texture_desc.Format,SampleDesc:DxgiCommon::DXGI_SAMPLE_DESC{Count:1,Quality:0},
+Usage:D3D11_USAGE_DEFAULT,BindFlags:D3D11_BIND_SHADER_RESOURCE.0 as u32,CPUAccessFlags:0,MiscFlags:0,
+};
+let mut copy=None;
+device.CreateTexture2D(&copy_desc,None,Some(&mut copy))?;
+let copy=copy.ok_or(E_FAIL)?;
+context.CopyResource(&copy,texture);
+copy
+};
+let mut srv=None;
+device.CreateShaderResourceView(&srv_tex,None,Some(&mut srv))?;
+let srv=srv.ok_or(E_FAIL)?;
+let rt_desc=D3D11_TEXTURE2D_DESC{
+Width:dst_width as u32,Height:dst_height as u32,MipLevels:1,ArraySize:1,
+Format:DxgiCommon::DXGI_FORMAT_B8G8R8A8_UNORM,SampleDesc:DxgiCommon::DXGI_SAMPLE_DESC{Count:1,Quality:0},
+Usage:D3D11_USAGE_DEFAULT,BindFlags:D3D11_BIND_RENDER_TARGET.0 as u32,CPUAccessFlags:0,MiscFlags:0,
+};
+let mut rt_tex=None;
+device.CreateTexture2D(&rt_desc,None,Some(&mut rt_tex))?;
+let rt_tex=rt_tex.ok_or(E_FAIL)?;
+let mut rtv=None;
+device.CreateRenderTargetView(&rt_tex,None,Some(&mut rtv))?;
+let rtv=rtv.ok_or(E_FAIL)?;
+let [vs_bc,ps_scrgb_bc,ps_pq_bc]=hdr_shader_bytecode()?;
+let(mut vs,mut ps)=(None,None);
+device.CreateVertexShader(vs_bc,None,Some(&mut vs))?;
+device.CreatePixelShader(if is_pq{ps_pq_bc}else{ps_scrgb_bc},None,Some(&mut ps))?;
+let rot_code=match normalize_rotation(rotation){
+DxgiCommon::DXGI_MODE_ROTATION_ROTATE90=>1,
+DxgiCommon::DXGI_MODE_ROTATION_ROTATE180=>2,
+DxgiCommon::DXGI_MODE_ROTATION_ROTATE270=>3,
+_=>0,
+};
+let params=HdrShaderParams{
+inv_sdr_white:1.0/safe_sdr_white_scale(sdr_white_scale),
+src_width:texture_desc.Width,
+src_height:texture_desc.Height,
+rotation:rot_code,
+};
+let cb_desc=D3D11_BUFFER_DESC{
+ByteWidth:size_of::<HdrShaderParams>()as u32,
+Usage:D3D11_USAGE_IMMUTABLE,
+BindFlags:D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+..Default::default()
+};
+let cb_init=D3D11_SUBRESOURCE_DATA{pSysMem:(&raw const params).cast(),..Default::default()};
+let mut cb=None;
+device.CreateBuffer(&cb_desc,Some(&cb_init),Some(&mut cb))?;
+context.ClearState();
+context.OMSetRenderTargets(Some(&[Some(rtv)]),None);
+context.RSSetViewports(Some(&[D3D11_VIEWPORT{Width:dst_width as f32,Height:dst_height as f32,MaxDepth:1.0,..Default::default()}]));
+context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+context.VSSetShader(&vs.ok_or(E_FAIL)?,None);
+context.PSSetShader(&ps.ok_or(E_FAIL)?,None);
+context.PSSetConstantBuffers(0,Some(&[cb]));
+context.PSSetShaderResources(0,Some(&[Some(srv)]));
+context.Draw(3,0);
+context.ClearState();
+
+let staging_desc=D3D11_TEXTURE2D_DESC{
+Width:dst_width as u32,Height:dst_height as u32,MipLevels:1,ArraySize:1,
+Format:DxgiCommon::DXGI_FORMAT_B8G8R8A8_UNORM,SampleDesc:DxgiCommon::DXGI_SAMPLE_DESC{Count:1,Quality:0},
+Usage:D3D11_USAGE_STAGING,BindFlags:0,CPUAccessFlags:D3D11_CPU_ACCESS_READ.0 as u32,MiscFlags:0,
+};
+let mut staging=None;
+device.CreateTexture2D(&staging_desc,None,Some(&mut staging))?;
+let staging=staging.ok_or(E_FAIL)?;
+context.CopyResource(&staging,&rt_tex);
+let mut mapped=D3D11_MAPPED_SUBRESOURCE::default();
+context.Map(&staging,0,D3D11_MAP_READ,0,Some(&mut mapped))?;
+let copied=(||->Result<CapturedImage>{
+if mapped.pData.is_null(){return Err(E_FAIL.into())}
+let row_bytes=dst_width.checked_mul(4).ok_or(E_INVALIDARG)?;
+let row_pitch=mapped.RowPitch as usize;
+let src_total=row_pitch.checked_mul(dst_height).ok_or(E_INVALIDARG)?;
+if row_pitch<row_bytes{return Err(E_INVALIDARG.into())}
+let src=std::slice::from_raw_parts(mapped.pData.cast::<u8>(),src_total);
+let mut output=vec![0u8;row_bytes*dst_height];
+if row_pitch==row_bytes{
+output.copy_from_slice(&src[..row_bytes*dst_height]);
+}else{
+for y in 0..dst_height{
+output[y*row_bytes..(y+1)*row_bytes].copy_from_slice(&src[y*row_pitch..y*row_pitch+row_bytes]);
+}
+}
+Ok(CapturedImage::new(dst_width as u32,dst_height as u32,output))
+})();
+context.Unmap(&staging,0);
+copied
 }
 
 unsafe fn decode_duplicated_frame(resource:&Dxgi::IDXGIResource,device:&ID3D11Device,context:&ID3D11DeviceContext,duplication_desc:&Dxgi::DXGI_OUTDUPL_DESC,color_space:Option<DxgiCommon::DXGI_COLOR_SPACE_TYPE>,sdr_white_scale:f32,fallback_rotation:DxgiCommon::DXGI_MODE_ROTATION,rect:RECT)->Result<CapturedImage>{
@@ -304,6 +500,19 @@ let texture:ID3D11Texture2D=resource.cast()?;
 let mut texture_desc=D3D11_TEXTURE2D_DESC::default();
 texture.GetDesc(&mut texture_desc);
 if texture_desc.Width==0||texture_desc.Height==0{return Err(E_FAIL.into())}
+let width=texture_desc.Width as usize;
+let height=texture_desc.Height as usize;
+let rotation=effective_rotation(width,height,rect,if duplication_desc.Rotation!=DxgiCommon::DXGI_MODE_ROTATION_UNSPECIFIED{duplication_desc.Rotation}else{fallback_rotation});
+let(dst_width,dst_height)=rotated_dimensions(width,height,rotation);
+if output_dimensions(rect)!=Some((dst_width,dst_height)){return Err(E_FAIL.into())}
+let is_pq=match texture_desc.Format{
+DxgiCommon::DXGI_FORMAT_R16G16B16A16_FLOAT=>false,
+DxgiCommon::DXGI_FORMAT_R10G10B10A2_UNORM if color_space.is_some_and(is_pq_color_space)=>true,
+_=>return Err(Dxgi::DXGI_ERROR_UNSUPPORTED.into()),
+};
+if let Ok(image)=convert_hdr_on_gpu(&texture,&texture_desc,device,context,rotation,sdr_white_scale,is_pq){
+return Ok(image);
+}
 let staging_desc=D3D11_TEXTURE2D_DESC{
 Width:texture_desc.Width,
 Height:texture_desc.Height,
@@ -324,25 +533,20 @@ let mut mapped=D3D11_MAPPED_SUBRESOURCE::default();
 context.Map(&staging,0,D3D11_MAP_READ,0,Some(&mut mapped))?;
 let converted=(||->Result<CapturedImage>{
 if mapped.pData.is_null(){return Err(E_FAIL.into())}
-let width=texture_desc.Width as usize;
-let height=texture_desc.Height as usize;
 let row_pitch=mapped.RowPitch as usize;
-let rotation=effective_rotation(width,height,rect,if duplication_desc.Rotation!=DxgiCommon::DXGI_MODE_ROTATION_UNSPECIFIED{duplication_desc.Rotation}else{fallback_rotation});
-let(dst_width,dst_height)=rotated_dimensions(width,height,rotation);
-if output_dimensions(rect)!=Some((dst_width,dst_height)){return Err(E_FAIL.into())}
 let bytes=row_pitch.checked_mul(height).ok_or(E_INVALIDARG)?;
 let data=std::slice::from_raw_parts(mapped.pData.cast::<u8>(),bytes);
-match texture_desc.Format{
-DxgiCommon::DXGI_FORMAT_R16G16B16A16_FLOAT=>convert_float_surface(data,row_pitch,width,height,rotation,sdr_white_scale),
-DxgiCommon::DXGI_FORMAT_R10G10B10A2_UNORM if color_space.is_some_and(is_pq_color_space)=>convert_pq2020_surface(data,row_pitch,width,height,rotation,sdr_white_scale),
-_=>Err(Dxgi::DXGI_ERROR_UNSUPPORTED.into()),
+if is_pq{
+convert_pq2020_surface(data,row_pitch,width,height,rotation,sdr_white_scale)
+}else{
+convert_float_surface(data,row_pitch,width,height,rotation,sdr_white_scale)
 }
 })();
 context.Unmap(&staging,0);
 converted
 }
 
-unsafe fn capture_hdr_output(adapter:&Dxgi::IDXGIAdapter1,output:&Dxgi::IDXGIOutput,sdr_white_scale:f32,color_space:Option<DxgiCommon::DXGI_COLOR_SPACE_TYPE>,fallback_rotation:DxgiCommon::DXGI_MODE_ROTATION,rect:RECT)->Result<CapturedImage>{
+unsafe fn capture_hdr_output(adapter:&Dxgi::IDXGIAdapter1,output:&Dxgi::IDXGIOutput,sdr_white_scale:f32,color_space:Option<DxgiCommon::DXGI_COLOR_SPACE_TYPE>,fallback_rotation:DxgiCommon::DXGI_MODE_ROTATION,rect:RECT)->Result<(CapturedImage,ID3D11Device,ID3D11DeviceContext)>{
 let dxgi_adapter:Dxgi::IDXGIAdapter=adapter.cast()?;
 let(mut device,mut context)=(None,None);
 D3D11CreateDevice(
@@ -362,17 +566,22 @@ let formats=[DxgiCommon::DXGI_FORMAT_R16G16B16A16_FLOAT,DxgiCommon::DXGI_FORMAT_
 let output5=output.cast::<Dxgi::IDXGIOutput5>()?;
 let duplication=output5.DuplicateOutput1(&device,0,&formats)?;
 let duplication_desc=duplication.GetDesc();
-for _ in 0..FRAME_ATTEMPTS{
+for attempt in 0..FRAME_ATTEMPTS{
 let mut info=Dxgi::DXGI_OUTDUPL_FRAME_INFO::default();
 let mut resource=None;
 match duplication.AcquireNextFrame(FRAME_WAIT_MS,&mut info,&mut resource){
 Ok(())=>{
-if let Some(resource)=resource{
+// On a static desktop, the first AcquireNextFrame returns a black placeholder with LastPresentTime==0;
+// nudge DWM immediately instead of wasting time decoding an empty frame.
+if attempt==0&&info.LastPresentTime==0&&info.AccumulatedFrames==0{
+drop(resource);
+let _=duplication.ReleaseFrame();
+}else if let Some(resource)=resource{
 let decoded=decode_duplicated_frame(&resource,&device,&context,&duplication_desc,color_space,sdr_white_scale,fallback_rotation,rect);
 let _=duplication.ReleaseFrame();
 drop(resource);
 let image=decoded?;
-if acquired_frame_is_usable(info.LastPresentTime!=0,info.AccumulatedFrames!=0,image_has_content(&image)){return Ok(image)}
+if acquired_frame_is_usable(info.LastPresentTime!=0,info.AccumulatedFrames!=0,image_has_content(&image)){return Ok((image,device,context))}
 }else{
 let _=duplication.ReleaseFrame();
 }
@@ -411,11 +620,13 @@ base.bgra[dst..dst+copy_width*4].copy_from_slice(&overlay.bgra[src..src+copy_wid
 }
 }
 
-unsafe fn overlay_hdr_displays(image:&mut CapturedImage,virtual_x:i32,virtual_y:i32)->Result<()>{
-let monitors=current_monitors();
+unsafe fn capture_hdr_displays(monitors:&[GdiMonitor],virtual_x:i32,virtual_y:i32,virtual_w:i32,virtual_h:i32,base:Option<&mut CapturedImage>)->Result<(Option<CapturedImage>,Option<(ID3D11Device,ID3D11DeviceContext)>)>{
 if monitors.is_empty(){return Err(E_FAIL.into())}
 let factory=Dxgi::CreateDXGIFactory1::<Dxgi::IDXGIFactory1>()?;
 let mut captured_rects=Vec::new();
+let mut shared_gpu=None;
+let mut owned_base:Option<CapturedImage>=None;
+let mut base=base;
 for adapter_index in 0..{
 let Ok(adapter)=factory.EnumAdapters1(adapter_index)else{break};
 for output_index in 0..{
@@ -423,7 +634,7 @@ let Ok(output)=adapter.EnumOutputs(output_index)else{break};
 let Ok(base_desc)=output.GetDesc()else{continue};
 if !base_desc.AttachedToDesktop.as_bool(){continue}
 let desc1=output.cast::<Dxgi::IDXGIOutput6>().ok().and_then(|output|output.GetDesc1().ok());
-let Some(monitor)=find_monitor(&monitors,base_desc.Monitor,base_desc.DesktopCoordinates)else{
+let Some(monitor)=find_monitor(monitors,base_desc.Monitor,base_desc.DesktopCoordinates)else{
 if desc1.as_ref().is_some_and(|desc|is_pq_color_space(desc.ColorSpace)){return Err(E_FAIL.into())}
 continue
 };
@@ -431,15 +642,24 @@ if !output_is_hdr(monitor,desc1.as_ref()){continue}
 let rect=desc1.as_ref().map(|desc|desc.DesktopCoordinates).unwrap_or(base_desc.DesktopCoordinates);
 let rotation=desc1.as_ref().map(|desc|desc.Rotation).unwrap_or(DxgiCommon::DXGI_MODE_ROTATION_IDENTITY);
 let color_space=desc1.as_ref().map(|desc|desc.ColorSpace);
-let overlay=capture_hdr_output(&adapter,&output,monitor.sdr_white_scale,color_space,rotation,rect)?;
-overlay_image(image,&overlay,rect.left-virtual_x,rect.top-virtual_y);
+let (overlay,device,context)=capture_hdr_output(&adapter,&output,monitor.sdr_white_scale,color_space,rotation,rect)?;
+if shared_gpu.is_none(){shared_gpu=Some((device,context));}
+let covers_virtual=rect.left==virtual_x&&rect.top==virtual_y&&rect.right-rect.left==virtual_w&&rect.bottom-rect.top==virtual_h;
+if let Some(target)=base.as_deref_mut(){
+overlay_image(target,&overlay,rect.left-virtual_x,rect.top-virtual_y);
+}else if covers_virtual&&owned_base.is_none(){
+owned_base=Some(overlay);
+}else{
+let target=owned_base.get_or_insert_with(||CapturedImage::new(virtual_w as u32,virtual_h as u32,vec![0u8;(virtual_w as usize)*(virtual_h as usize)*4]));
+overlay_image(target,&overlay,rect.left-virtual_x,rect.top-virtual_y);
+}
 captured_rects.push(rect);
 }
 }
-for monitor in &monitors{
+for monitor in monitors{
 if monitor.advanced_color_enabled&&!captured_rects.iter().any(|&rect|same_rect(rect,monitor.rect)){return Err(Dxgi::DXGI_ERROR_NOT_FOUND.into())}
 }
-Ok(())
+Ok((owned_base,shared_gpu))
 }
 
 fn capture_gdi_rect(x:i32,y:i32,w:i32,h:i32)->Result<CapturedImage>{unsafe{
@@ -454,11 +674,22 @@ let data=ok.map(|_|std::slice::from_raw_parts(ptr.cast::<u8>(),len as usize).to_
 let mut data=data?;for a in data.iter_mut().skip(3).step_by(4){*a=255}Ok(CapturedImage::new(w as u32,h as u32,data))})();
 let _=DeleteDC(mem);ReleaseDC(None,dc);result}}
 
-pub fn capture_virtual_desktop()->Result<CapturedImage>{
+pub fn capture_virtual_desktop_with_device()->Result<(CapturedImage,Option<(ID3D11Device,ID3D11DeviceContext)>)>{
 let(x,y,w,h)=(unsafe{GetSystemMetrics(SM_XVIRTUALSCREEN)},unsafe{GetSystemMetrics(SM_YVIRTUALSCREEN)},unsafe{GetSystemMetrics(SM_CXVIRTUALSCREEN)},unsafe{GetSystemMetrics(SM_CYVIRTUALSCREEN)});
+if w<=0||h<=0{return Err(E_INVALIDARG.into())}
+let monitors=current_monitors();
+let all_hdr=!monitors.is_empty()&&monitors.iter().all(|m|m.advanced_color_enabled);
+if all_hdr{
+let(image,gpu)=unsafe{capture_hdr_displays(&monitors,x,y,w,h,None)?};
+if let Some(image)=image{return Ok((image,gpu))}
+}
 let mut image=capture_gdi_rect(x,y,w,h)?;
-unsafe{overlay_hdr_displays(&mut image,x,y)?}
-Ok(image)
+let(_,gpu)=unsafe{capture_hdr_displays(&monitors,x,y,w,h,Some(&mut image))?};
+Ok((image,gpu))
+}
+
+pub fn capture_virtual_desktop()->Result<CapturedImage>{
+capture_virtual_desktop_with_device().map(|(image,_)|image)
 }
 pub fn self_test_capture_pipeline()->bool{
 let monitors=current_monitors();
@@ -473,13 +704,153 @@ if IsWindowVisible(hwnd).as_bool()&&!IsIconic(hwnd).as_bool(){
 let _=DwmGetWindowAttribute(hwnd,DWMWA_CLOAKED,(&raw mut cloak).cast(),4);
 if cloak==0&&(DwmGetWindowAttribute(hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,(&raw mut r).cast(),16).is_ok()||GetWindowRect(hwnd,&mut r).is_ok())&&r.right>r.left&&r.bottom>r.top{(*(p.0 as *mut Vec<(HWND,RECT)>)).push((hwnd,r))}}TRUE}
 let mut list=Vec::new();unsafe{EnumWindows(Some(visit),LPARAM(&raw mut list as isize))?}Ok(list)}
+fn alloc_global_bytes(bytes:&[u8])->Result<HGLOBAL>{
+unsafe{
+let mem=GlobalAlloc(GMEM_MOVEABLE,bytes.len())?;
+let ptr=GlobalLock(mem);
+if ptr.is_null(){let _=GlobalFree(mem);return Err(Error::from_win32())}
+ptr.cast::<u8>().copy_from_nonoverlapping(bytes.as_ptr(),bytes.len());
+let _=GlobalUnlock(mem);
+Ok(mem)
+}
+}
+
+unsafe fn open_clipboard_retry(hwnd:HWND)->Result<()>{
+let mut last=Err(Error::from_win32());
+for attempt in 0..10{
+match OpenClipboard(hwnd){
+Ok(())=>return Ok(()),
+Err(e)=>{last=Err(e);if attempt<9{std::thread::sleep(Duration::from_millis(10))}}
+}
+}
+last
+}
+
 impl CapturedImage{
-pub fn copy_clipboard(&self,owner:HWND)->Result<()>{if !self.valid()||owner.is_invalid(){return Err(E_INVALIDARG.into())}
-unsafe{let n=size_of::<BITMAPINFOHEADER>();let mem=GlobalAlloc(GMEM_MOVEABLE,n+self.bgra.len())?;
-let result=(||{let ptr=GlobalLock(mem);if ptr.is_null(){return Err(Error::from_win32())}
-ptr.cast::<BITMAPINFOHEADER>().write(header(self.width as i32,self.height as i32));ptr.cast::<u8>().add(n).copy_from_nonoverlapping(self.bgra.as_ptr(),self.bgra.len());let _=GlobalUnlock(mem);
-OpenClipboard(owner)?;const CF_DIB:u32=8;let res=EmptyClipboard().and_then(|_|SetClipboardData(CF_DIB,HANDLE(mem.0))).map(drop);let _=CloseClipboard();res})();
-if result.is_err(){let _=GlobalFree(mem);}result}}
+/// Standard bottom-up 24bpp BI_RGB DIB (positive biHeight, 4-byte aligned rows)
+/// required for broad compatibility with WeChat, QQ, Electron, Office, and GDI CF_BITMAP synthesis.
+fn build_dib_24bpp(&self)->Result<Vec<u8>>{
+if !self.valid(){return Err(E_INVALIDARG.into())}
+let w=self.width as usize;
+let h=self.height as usize;
+let stride=(w.checked_mul(3).and_then(|n|n.checked_add(3)).ok_or(E_INVALIDARG)?)&!3;
+let image_size=stride.checked_mul(h).ok_or(E_INVALIDARG)?;
+let hdr_size=size_of::<BITMAPINFOHEADER>();
+let hdr=BITMAPINFOHEADER{
+biSize:hdr_size as u32,
+biWidth:self.width as i32,
+biHeight:self.height as i32,
+biPlanes:1,
+biBitCount:24,
+biCompression:BI_RGB.0,
+biSizeImage:image_size as u32,
+biXPelsPerMeter:3780,
+biYPelsPerMeter:3780,
+..Default::default()
+};
+let mut out=vec![0u8;hdr_size+image_size];
+unsafe{std::ptr::copy_nonoverlapping((&raw const hdr).cast::<u8>(),out.as_mut_ptr(),hdr_size);}
+let pixels=&mut out[hdr_size..];
+for dst_y in 0..h{
+let src_y=h-1-dst_y;
+let src_row=&self.bgra[src_y*w*4..(src_y+1)*w*4];
+let dst_row=&mut pixels[dst_y*stride..dst_y*stride+w*3];
+for x in 0..w{
+let si=x*4;
+let di=x*3;
+dst_row[di]=src_row[si];
+dst_row[di+1]=src_row[si+1];
+dst_row[di+2]=src_row[si+2];
+}
+}
+Ok(out)
+}
+
+fn encode_png(&self)->Result<Vec<u8>>{
+if !self.valid(){return Err(E_INVALIDARG.into())}
+let _com=crate::Com::new()?;
+unsafe{
+let factory:IWICImagingFactory=CoCreateInstance(&CLSID_WICImagingFactory,None,CLSCTX_INPROC_SERVER)?;
+let stream=CreateStreamOnHGlobal(HGLOBAL::default(),true)?;
+let encoder=factory.CreateEncoder(&GUID_ContainerFormatPng,std::ptr::null())?;
+encoder.Initialize(&stream,WICBitmapEncoderNoCache)?;
+let mut frame=None;
+encoder.CreateNewFrame(&mut frame,std::ptr::null_mut())?;
+let frame=frame.ok_or(E_FAIL)?;
+frame.Initialize(None)?;
+frame.SetSize(self.width,self.height)?;
+let mut fmt=GUID_WICPixelFormat24bppBGR;
+frame.SetPixelFormat(&mut fmt)?;
+if fmt!=GUID_WICPixelFormat24bppBGR{return Err(E_FAIL.into())}
+let w=self.width as usize;
+let h=self.height as usize;
+let mut bgr=vec![0u8;w*h*3];
+for (src,dst) in self.bgra.chunks_exact(4).zip(bgr.chunks_exact_mut(3)){
+dst[0]=src[0];dst[1]=src[1];dst[2]=src[2];
+}
+frame.WritePixels(self.height,self.width*3,&bgr)?;
+frame.Commit()?;
+encoder.Commit()?;
+let mut pos=0u64;
+stream.Seek(0,STREAM_SEEK_CUR,Some(&mut pos))?;
+let len=pos as usize;
+let hglobal=GetHGlobalFromStream(&stream)?;
+let ptr=GlobalLock(hglobal);
+if ptr.is_null(){return Err(Error::from_win32())}
+let bytes=std::slice::from_raw_parts(ptr.cast::<u8>(),len).to_vec();
+let _=GlobalUnlock(hglobal);
+Ok(bytes)
+}
+}
+
+pub fn copy_clipboard(&self,owner:HWND)->Result<()>{
+if !self.valid(){return Err(E_INVALIDARG.into())}
+let dib=self.build_dib_24bpp()?;
+let png=self.encode_png().ok();
+unsafe{
+let mut persistent_owner=HWND::default();
+if let Ok(tray)=FindWindowW(w!("MochiShot_TrayHost"),None){
+if !tray.is_invalid()&&IsWindow(tray).as_bool(){
+let mut pid=0u32;
+GetWindowThreadProcessId(tray,Some(&mut pid));
+if pid==std::process::id(){persistent_owner=tray;}
+}
+}
+let temp_owner=if !persistent_owner.is_invalid(){
+None
+}else if !owner.is_invalid()&&IsWindow(owner).as_bool(){
+None
+}else{
+Some(CreateWindowExW(Default::default(),w!("STATIC"),None,WS_POPUP,0,0,0,0,None,None,None,None)?)
+};
+let clip_owner=if !persistent_owner.is_invalid(){persistent_owner}else{temp_owner.unwrap_or(owner)};
+let dib_mem=alloc_global_bytes(&dib)?;
+let png_mem=png.as_deref().and_then(|b|alloc_global_bytes(b).ok());
+let res=(||->Result<()>{
+open_clipboard_retry(clip_owner)?;
+let inner=(||->Result<()>{
+EmptyClipboard()?;
+const CF_DIB:u32=8;
+SetClipboardData(CF_DIB,HANDLE(dib_mem.0))?;
+if let Some(pm)=png_mem{
+let cf_png=RegisterClipboardFormatW(w!("PNG"));
+if cf_png==0||SetClipboardData(cf_png,HANDLE(pm.0)).is_err(){
+let _=GlobalFree(pm);
+}
+}
+Ok(())
+})();
+let _=CloseClipboard();
+inner
+})();
+if res.is_err(){
+let _=GlobalFree(dib_mem);
+if let Some(pm)=png_mem{let _=GlobalFree(pm);}
+}
+if let Some(tmp)=temp_owner{let _=DestroyWindow(tmp);}
+res
+}
+}
 pub fn save(&self,path:&Path,jpeg:bool)->Result<()>{if !self.valid(){return Err(E_INVALIDARG.into())}
 let _com=crate::Com::new()?;unsafe{
 let factory:IWICImagingFactory=CoCreateInstance(&CLSID_WICImagingFactory,None,CLSCTX_INPROC_SERVER)?;
@@ -502,12 +873,7 @@ self.save(&path,jpeg)?;Ok(Some(path))}}
 }
 
 pub fn copy_bgra_to_clipboard(image:&CapturedImage)->Result<()>{
-    unsafe {
-        let owner=CreateWindowExW(Default::default(),w!("STATIC"),None,WS_POPUP,0,0,0,0,None,None,None,None)?;
-        let result=image.copy_clipboard(owner);
-        let _=DestroyWindow(owner);
-        result
-    }
+    image.copy_clipboard(HWND::default())
 }
 
 #[cfg(test)]
@@ -658,6 +1024,118 @@ let landscape=RECT{left:0,top:0,right:1024,bottom:768};
 assert_eq!(effective_rotation(1024,768,portrait,DxgiCommon::DXGI_MODE_ROTATION_ROTATE90),DxgiCommon::DXGI_MODE_ROTATION_ROTATE90);
 assert_eq!(effective_rotation(768,1024,portrait,DxgiCommon::DXGI_MODE_ROTATION_ROTATE90),DxgiCommon::DXGI_MODE_ROTATION_IDENTITY);
 assert_eq!(effective_rotation(1024,768,landscape,DxgiCommon::DXGI_MODE_ROTATION_ROTATE180),DxgiCommon::DXGI_MODE_ROTATION_ROTATE180);
+}
+
+#[test]
+fn srgb_lut_matches_exact_formula(){
+for i in 0..=1000{
+let v=i as f32/1000.0;
+let exact=(linear_to_srgb(v)*255.0).round()as i32;
+let approx=linear_to_srgb_u8(v)as i32;
+assert!((exact-approx).abs()<=1,"v={v} exact={exact} approx={approx}");
+}
+}
+
+#[test]
+fn gpu_hdr_shader_matches_cpu_tone_mapping(){
+unsafe{
+let(mut device,mut context)=(None,None);
+let created=D3D11CreateDevice(
+None,D3D_DRIVER_TYPE_HARDWARE,HMODULE::default(),D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+Some(&[D3D_FEATURE_LEVEL_11_0,D3D_FEATURE_LEVEL_10_1,D3D_FEATURE_LEVEL_10_0]),
+D3D11_SDK_VERSION,Some(&mut device),None,Some(&mut context),
+).or_else(|_|D3D11CreateDevice(
+None,D3D_DRIVER_TYPE_WARP,HMODULE::default(),D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+Some(&[D3D_FEATURE_LEVEL_11_0,D3D_FEATURE_LEVEL_10_1,D3D_FEATURE_LEVEL_10_0]),
+D3D11_SDK_VERSION,Some(&mut device),None,Some(&mut context),
+));
+assert!(created.is_ok());
+let device=device.unwrap();
+let context=context.unwrap();
+// 2x2 FP16 texture: (0,0)=0.4855957 (0x37c5), (1,0)=0, (0,1)=0, (1,1)=2.25 (0x4080)
+let gray_bits:u16=0x37c5;
+let white_bits:u16=0x4080;
+let mut src=[0u16;2*2*4];
+for c in 0..3{src[c]=gray_bits;} src[3]=0x3c00;
+src[7]=0x3c00;
+src[11]=0x3c00;
+for c in 0..3{src[12+c]=white_bits;} src[15]=0x3c00;
+let desc=D3D11_TEXTURE2D_DESC{
+Width:2,Height:2,MipLevels:1,ArraySize:1,
+Format:DxgiCommon::DXGI_FORMAT_R16G16B16A16_FLOAT,
+SampleDesc:DxgiCommon::DXGI_SAMPLE_DESC{Count:1,Quality:0},
+Usage:D3D11_USAGE_IMMUTABLE,
+BindFlags:D3D11_BIND_SHADER_RESOURCE.0 as u32,
+CPUAccessFlags:0,MiscFlags:0,
+};
+let init=D3D11_SUBRESOURCE_DATA{pSysMem:src.as_ptr().cast(),SysMemPitch:16,SysMemSlicePitch:0};
+let mut tex=None;
+device.CreateTexture2D(&desc,Some(&init),Some(&mut tex)).unwrap();
+let tex=tex.unwrap();
+let gpu_img=convert_hdr_on_gpu(&tex,&desc,&device,&context,DxgiCommon::DXGI_MODE_ROTATION_ROTATE90,2.25,false).unwrap();
+assert_eq!((gpu_img.width,gpu_img.height),(2,2));
+let px=|x:usize,y:usize|{let i=(y*2+x)*4;[gpu_img.bgra[i+2],gpu_img.bgra[i+1],gpu_img.bgra[i],gpu_img.bgra[i+3]]};
+// Under ROTATE90: src(0,0)->dst(1,0)=128 gray, src(1,1)->dst(0,1)=white
+assert!((px(1,0)[0]as i32-128).abs()<=1,"got {:?}",px(1,0));
+assert_eq!(px(1,0)[3],255);
+assert_eq!(px(1,1),[0,0,0,255]);
+assert_eq!(px(0,0),[0,0,0,255]);
+assert!(px(0,1)[0]>=250&&px(0,1)[0]<255);
+assert_eq!(px(0,1)[3],255);
+}
+}
+
+#[test]
+fn clipboard_writes_bottom_up_dib_and_png_formats(){
+// 5x3 odd width verifies 4-byte DIB row padding (5*3=15 -> stride 16) and bottom-up flip.
+let mut bgra=vec![0u8;5*3*4];
+// Top-left (0,0) = RGB(10, 20, 30) -> BGRA(30, 20, 10, 255)
+bgra[0..4].copy_from_slice(&[30,20,10,255]);
+// Bottom-right (4,2) = RGB(200, 150, 100) -> BGRA(100, 150, 200, 255)
+let br=(2*5+4)*4;
+bgra[br..br+4].copy_from_slice(&[100,150,200,255]);
+let img=CapturedImage::new(5,3,bgra);
+let dib=img.build_dib_24bpp().unwrap();
+assert_eq!(dib.len(),size_of::<BITMAPINFOHEADER>()+16*3);
+let png=img.encode_png().unwrap();
+assert_eq!(&png[..8],b"\x89PNG\r\n\x1a\n");
+
+copy_bgra_to_clipboard(&img).unwrap();
+unsafe{
+const CF_BITMAP:u32=2;
+const CF_DIB:u32=8;
+let cf_png=RegisterClipboardFormatW(w!("PNG"));
+assert!(IsClipboardFormatAvailable(CF_DIB).is_ok());
+assert!(IsClipboardFormatAvailable(CF_BITMAP).is_ok());
+assert!(cf_png!=0&&IsClipboardFormatAvailable(cf_png).is_ok());
+
+open_clipboard_retry(HWND::default()).unwrap();
+let h_dib=HGLOBAL(GetClipboardData(CF_DIB).unwrap().0);
+let p_dib=GlobalLock(h_dib);
+assert!(!p_dib.is_null());
+let hdr=*(p_dib.cast::<BITMAPINFOHEADER>());
+assert_eq!(hdr.biWidth,5);
+assert_eq!(hdr.biHeight,3); // MUST be positive bottom-up!
+assert_eq!(hdr.biBitCount,24);
+assert_eq!(hdr.biCompression,BI_RGB.0);
+assert_eq!(hdr.biSizeImage,16*3);
+let body=std::slice::from_raw_parts(p_dib.cast::<u8>().add(size_of::<BITMAPINFOHEADER>()),16*3);
+// Bottom row in DIB (row 0) corresponds to source y=2; x=4 is bytes 12..15 = BGR(100, 150, 200)
+assert_eq!(&body[12..15],&[100,150,200]);
+// Top row in DIB (row 2) corresponds to source y=0; x=0 is bytes 32..35 = BGR(30, 20, 10)
+assert_eq!(&body[32..35],&[30,20,10]);
+let _=GlobalUnlock(h_dib);
+
+let h_png=HGLOBAL(GetClipboardData(cf_png).unwrap().0);
+let p_png=GlobalLock(h_png);
+assert!(!p_png.is_null());
+let png_len=GlobalSize(h_png);
+assert!(png_len>=png.len());
+let png_slice=std::slice::from_raw_parts(p_png.cast::<u8>(),8);
+assert_eq!(png_slice,b"\x89PNG\r\n\x1a\n");
+let _=GlobalUnlock(h_png);
+let _=CloseClipboard();
+}
 }
 
 }
